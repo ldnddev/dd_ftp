@@ -81,11 +81,18 @@ jobs:
             chmod 0755 "${stage}/dd_ftp"
           fi
           cp dd_ftp_theme.yml "${stage}/dd_ftp_theme.yml"
+          mkdir -p "${stage}/assets/icons/png/48" \
+                   "${stage}/assets/icons/png/256" \
+                   "${stage}/assets/icons/png/512"
+          cp assets/icons/dd_ftp.svg "${stage}/assets/icons/dd_ftp.svg"
+          cp assets/icons/png/48/dd_ftp.png "${stage}/assets/icons/png/48/dd_ftp.png"
+          cp assets/icons/png/256/dd_ftp.png "${stage}/assets/icons/png/256/dd_ftp.png"
+          cp assets/icons/png/512/dd_ftp.png "${stage}/assets/icons/png/512/dd_ftp.png"
 
           if [[ "$target" == *windows* ]]; then
-            tar -C "$stage" -czf "dist/dd_ftp-${target}.tar.gz" dd_ftp.exe dd_ftp_theme.yml
+            tar -C "$stage" -czf "dist/dd_ftp-${target}.tar.gz" dd_ftp.exe dd_ftp_theme.yml assets
           else
-            tar -C "$stage" -czf "dist/dd_ftp-${target}.tar.gz" dd_ftp dd_ftp_theme.yml
+            tar -C "$stage" -czf "dist/dd_ftp-${target}.tar.gz" dd_ftp dd_ftp_theme.yml assets
           fi
           rm -rf "$stage"
 

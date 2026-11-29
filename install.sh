@@ -82,7 +82,7 @@ Options:
   --version TAG       Release tag to install (default: latest)
   --branch NAME       Git branch to clone when building from source
   --prefix DIR        Install binaries into DIR (same as INSTALL_DIR)
-  --uninstall         Remove the chosen binary and its launcher
+  --uninstall         Remove the chosen binary, its launcher, and unused icons
   --print-target      Print the detected package target and exit
   --dry-run           Show what would be installed, then exit
   --self-test         Check archive, checksum, and launcher handling, then exit
@@ -97,9 +97,10 @@ Environment:
   VERSION             Release tag or "latest"
   REPO                GitHub owner/name (default: ldnddev/dd_ftp)
   CONFIG_DIR          Theme directory (default: ~/.config/ldnddev)
-  XDG_DATA_HOME       Linux launcher parent when the binary stays under \$HOME
+  XDG_DATA_HOME       Linux launcher and icon parent when the binary stays under \$HOME
 
-Uninstall removes only the chosen binary and its .desktop file.
+Uninstall removes the chosen binary and its .desktop file. The shared
+desktop icon files are removed only when neither program remains.
 dd_ftp_theme.yml, app config, bookmarks, and keyring secrets stay.
 The window needs Vulkan (libvulkan1 and a driver) and Wayland or X11.
 
@@ -497,6 +498,64 @@ apps_dir() {
   esac
 }
 
+# Icons follow the same prefix as the .desktop files: a binary under
+# $HOME is published in the user hicolor theme; a binary outside $HOME
+# is published under that prefix's share/icons/hicolor.
+icons_dir() {
+  local dir prefix
+  dir="${INSTALL_DIR%/}"
+  case "$dir" in
+    "$HOME" | "$HOME"/*)
+      if [[ -n "${XDG_DATA_HOME:-}" ]]; then
+        printf '%s/icons/hicolor\n' "${XDG_DATA_HOME%/}"
+      else
+        printf '%s/.local/share/icons/hicolor\n' "$HOME"
+      fi
+      ;;
+    */bin)
+      prefix="${dir%/bin}"
+      if [[ -z "$prefix" || "$prefix" == "/" ]]; then
+        printf '/share/icons/hicolor\n'
+      else
+        printf '%s/share/icons/hicolor\n' "$prefix"
+      fi
+      ;;
+    *)
+      printf '%s/share/icons/hicolor\n' "$(dirname "$dir")"
+      ;;
+  esac
+}
+
+# Optional $1 is an extra tree to search (checkout root or extracted
+# package). ICON_SRC overrides the search for tests.
+# stdout is the directory that holds $APP_NAME.svg and png/{48,256,512}/.
+find_icon_src() {
+  local extra="${1:-}" dir
+  if [[ -n "${ICON_SRC:-}" && -f "${ICON_SRC}/${APP_NAME}.svg" ]]; then
+    printf '%s\n' "${ICON_SRC%/}"
+    return 0
+  fi
+  if [[ -n "$extra" ]]; then
+    if [[ -f "${extra}/${APP_NAME}.svg" ]]; then
+      printf '%s\n' "${extra%/}"
+      return 0
+    fi
+    if [[ -f "${extra}/assets/icons/${APP_NAME}.svg" ]]; then
+      printf '%s/assets/icons\n' "${extra%/}"
+      return 0
+    fi
+    if [[ -f "${extra}/icons/${APP_NAME}.svg" ]]; then
+      printf '%s/icons\n' "${extra%/}"
+      return 0
+    fi
+  fi
+  if dir="$(script_dir)" && [[ -f "$dir/assets/icons/${APP_NAME}.svg" ]]; then
+    printf '%s/assets/icons\n' "$dir"
+    return 0
+  fi
+  return 1
+}
+
 launcher_name_ok() {
   case "$BIN_DST_NAME" in
     '' | *[[:cntrl:]]* | *'/'* | *'\\'* ) return 1 ;;
@@ -542,7 +601,7 @@ write_desktop() {
     printf '%s\n' "Categories=Network;FileTransfer;"
     printf '%s\n' "Keywords=ftp;sftp;ftps;file;transfer;"
     printf '%s\n' "StartupNotify=false"
-    printf '%s\n' "Icon=utilities-terminal"
+    printf '%s\n' "Icon=${APP_NAME}"
   } >"$dest"
   chmod 644 "$dest"
 }
@@ -566,7 +625,7 @@ write_gui_desktop() {
     printf '%s\n' "Keywords=ftp;sftp;ftps;file;transfer;"
     printf '%s\n' "StartupNotify=true"
     printf '%s\n' "StartupWMClass=${GUI_APP_ID}"
-    printf '%s\n' "Icon=utilities-terminal"
+    printf '%s\n' "Icon=${APP_NAME}"
   } >"$dest"
   chmod 644 "$dest"
 }
@@ -576,6 +635,87 @@ refresh_desktop_database() {
   if have update-desktop-database; then
     update-desktop-database "$dir" >/dev/null 2>&1 || true
   fi
+}
+
+refresh_icon_cache() {
+  local root=$1
+  if have gtk-update-icon-cache && [[ -f "$root/index.theme" ]]; then
+    gtk-update-icon-cache -f -t "$root" >/dev/null 2>&1 || true
+  fi
+}
+
+# Optional $1 is passed to find_icon_src. Missing artwork is a warning,
+# not a failed install: older release archives do not include the icons.
+install_icons() {
+  local src root sz dest
+  if [[ "$(detect_os)" != "linux" ]]; then
+    return 0
+  fi
+  src="$(find_icon_src "${1:-}")" || {
+    warn "desktop icons not found; launchers will use Icon=${APP_NAME} without installed artwork"
+    return 0
+  }
+  root="$(icons_dir)"
+  for sz in 48 256 512; do
+    dest="${root}/${sz}x${sz}/apps/${APP_NAME}.png"
+    [[ -f "$src/png/${sz}/${APP_NAME}.png" ]] \
+      || fail "missing icon ${src}/png/${sz}/${APP_NAME}.png"
+    install_file "$src/png/${sz}/${APP_NAME}.png" "$dest" 0644
+  done
+  dest="${root}/scalable/apps/${APP_NAME}.svg"
+  install_file "$src/${APP_NAME}.svg" "$dest" 0644
+  refresh_icon_cache "$root"
+  info "installed icons under ${root}"
+}
+
+remove_icons() {
+  local root sz removed=0
+  if [[ "$(detect_os)" != "linux" ]]; then
+    return 0
+  fi
+  root="$(icons_dir)"
+  for sz in 48 256 512; do
+    if [[ -e "${root}/${sz}x${sz}/apps/${APP_NAME}.png" || -L "${root}/${sz}x${sz}/apps/${APP_NAME}.png" ]]; then
+      rm -f -- "${root}/${sz}x${sz}/apps/${APP_NAME}.png"
+      removed=1
+    fi
+  done
+  if [[ -e "${root}/scalable/apps/${APP_NAME}.svg" || -L "${root}/scalable/apps/${APP_NAME}.svg" ]]; then
+    rm -f -- "${root}/scalable/apps/${APP_NAME}.svg"
+    removed=1
+  fi
+  refresh_icon_cache "$root"
+  if [[ "$removed" -eq 1 ]]; then
+    info "removed icons under ${root}"
+  fi
+}
+
+# The TUI and GUI launchers share Icon=dd_ftp. Keep the artwork if either
+# binary or launcher is still present after the current uninstall step.
+icons_still_needed() {
+  local bin desk
+  if [[ "$(detect_os)" != "linux" ]]; then
+    return 1
+  fi
+  bin="$(installed_bin_path)"
+  if [[ -e "$bin" || -L "$bin" ]]; then
+    return 0
+  fi
+  bin="$(installed_gui_path)"
+  if [[ -e "$bin" || -L "$bin" ]]; then
+    return 0
+  fi
+  if launcher_name_ok; then
+    desk="$(desktop_path)" || desk=""
+    if [[ -n "$desk" && ( -e "$desk" || -L "$desk" ) ]]; then
+      return 0
+    fi
+  fi
+  desk="$(gui_desktop_path)"
+  if [[ -e "$desk" || -L "$desk" ]]; then
+    return 0
+  fi
+  return 1
 }
 
 install_desktop_launcher() {
@@ -678,7 +818,8 @@ remove_gui_files() {
   refresh_desktop_database "$(dirname "$desktop")"
 }
 
-# $1 is tui, gui, or both. Only that binary and its .desktop file are removed.
+# $1 is tui, gui, or both. That binary and its .desktop file are removed.
+# The shared icon files are removed only when neither program remains.
 do_uninstall() {
   local choice=$1
   local theme="${CONFIG_DIR}/${THEME_FILE}"
@@ -691,6 +832,12 @@ do_uninstall() {
       ;;
     *) fail "internal: unknown uninstall target '${choice}'" ;;
   esac
+
+  if icons_still_needed; then
+    :
+  else
+    remove_icons
+  fi
 
   refresh_launchers
   info "left ${theme}, bookmarks, and keyring secrets in place"
@@ -812,6 +959,7 @@ install_tui_from_release() {
   if [[ -f "$theme" ]]; then
     install_theme_if_present "$theme"
   fi
+  install_icons "$extracted"
   return 0
 }
 
@@ -843,6 +991,7 @@ install_gui_from_release() {
   install_file "$src_bin" "$dest" 0755
   info "installed ${dest}"
   info "dd_ftp-gui needs Vulkan (libvulkan1 and a driver) and Wayland or X11."
+  install_icons "$extracted"
   return 0
 }
 
@@ -883,6 +1032,7 @@ build_and_install_from() {
     info "installed ${dest}"
     info "dd_ftp-gui needs Vulkan (libvulkan1 and a driver) and Wayland or X11."
   fi
+  install_icons "$src_dir"
 }
 
 install_from_source() {
@@ -1022,6 +1172,31 @@ PY
     || fail "self-test: non-bin prefix apps dir was $(apps_dir)"
 
   INSTALL_DIR="${HOME}/.local/bin"
+  XDG_DATA_HOME=""
+  [[ "$(icons_dir)" == "${HOME}/.local/share/icons/hicolor" ]] \
+    || fail "self-test: user icons dir was $(icons_dir)"
+
+  XDG_DATA_HOME="${work}/xdg"
+  [[ "$(icons_dir)" == "${XDG_DATA_HOME}/icons/hicolor" ]] \
+    || fail "self-test: XDG icons dir was $(icons_dir)"
+
+  INSTALL_DIR="/usr/local/bin"
+  [[ "$(icons_dir)" == "/usr/local/share/icons/hicolor" ]] \
+    || fail "self-test: /usr/local icons dir was $(icons_dir)"
+
+  INSTALL_DIR="/usr/bin"
+  [[ "$(icons_dir)" == "/usr/share/icons/hicolor" ]] \
+    || fail "self-test: /usr icons dir was $(icons_dir)"
+
+  INSTALL_DIR="/bin"
+  [[ "$(icons_dir)" == "/share/icons/hicolor" ]] \
+    || fail "self-test: /bin icons dir was $(icons_dir)"
+
+  INSTALL_DIR="/opt/dd_ftp"
+  [[ "$(icons_dir)" == "/opt/share/icons/hicolor" ]] \
+    || fail "self-test: non-bin prefix icons dir was $(icons_dir)"
+
+  INSTALL_DIR="${HOME}/.local/bin"
   XDG_DATA_HOME="${work}/xdg"
   install_desktop_launcher
   local desk="${XDG_DATA_HOME}/applications/dd_ftp.desktop"
@@ -1036,6 +1211,8 @@ PY
     || fail "self-test: launcher Exec does not match ${bin_path}"
   grep -F "TryExec=${bin_path}" "$desk" >/dev/null \
     || fail "self-test: launcher TryExec does not match ${bin_path}"
+  grep -F "Icon=${APP_NAME}" "$desk" >/dev/null \
+    || fail "self-test: launcher Icon is not ${APP_NAME}"
   if have desktop-file-validate; then
     desktop-file-validate "$desk" || fail "self-test: desktop-file-validate failed"
   fi
@@ -1056,9 +1233,79 @@ PY
     || fail "self-test: window launcher StartupWMClass"
   grep -F "Exec=$(desktop_quote "$gui_path")" "$gui_desk" >/dev/null \
     || fail "self-test: window Exec does not match ${gui_path}"
+  grep -F "Icon=${APP_NAME}" "$gui_desk" >/dev/null \
+    || fail "self-test: window launcher Icon is not ${APP_NAME}"
   if have desktop-file-validate; then
     desktop-file-validate "$gui_desk" || fail "self-test: window desktop-file-validate failed"
   fi
+
+  # Install artwork without an index.theme, then again with one. The
+  # cache tool must not fail the install in either case.
+  local icon_root icon_svg
+  icon_root="$(icons_dir)"
+  [[ ! -f "${icon_root}/index.theme" ]] \
+    || fail "self-test: unexpected index.theme before icon install"
+  install_icons
+  icon_svg="${icon_root}/scalable/apps/${APP_NAME}.svg"
+  [[ -f "$icon_svg" ]] || fail "self-test: svg icon was not installed"
+  [[ "$(stat -c '%a' "$icon_svg")" == "644" ]] \
+    || fail "self-test: svg icon mode was $(stat -c '%a' "$icon_svg")"
+  for sz in 48 256 512; do
+    [[ -f "${icon_root}/${sz}x${sz}/apps/${APP_NAME}.png" ]] \
+      || fail "self-test: ${sz}x${sz} icon was not installed"
+  done
+
+  mkdir -p "$icon_root"
+  cat >"${icon_root}/index.theme" <<'THEME'
+[Icon Theme]
+Name=Hicolor
+Comment=self-test
+Directories=48x48/apps,256x256/apps,512x512/apps,scalable/apps
+
+[48x48/apps]
+Size=48
+Context=Applications
+Type=Fixed
+
+[256x256/apps]
+Size=256
+Context=Applications
+Type=Fixed
+
+[512x512/apps]
+Size=512
+Context=Applications
+Type=Fixed
+
+[scalable/apps]
+Size=128
+MaxSize=512
+Context=Applications
+Type=Scalable
+THEME
+  install_icons
+  [[ -f "$icon_svg" ]] || fail "self-test: svg icon missing after cache refresh"
+
+  # A PREFIX tree outside $HOME uses $PREFIX/share, not XDG_DATA_HOME.
+  local prefix_root prefix_dir saved_install
+  saved_install="$INSTALL_DIR"
+  prefix_dir="${work}/prefix"
+  INSTALL_DIR="${prefix_dir}/bin"
+  mkdir -p "$INSTALL_DIR"
+  prefix_root="$(icons_dir)"
+  [[ "$prefix_root" == "${prefix_dir}/share/icons/hicolor" ]] \
+    || fail "self-test: prefix icons dir was ${prefix_root}"
+  install_icons
+  [[ -f "${prefix_root}/scalable/apps/${APP_NAME}.svg" ]] \
+    || fail "self-test: prefix svg icon was not installed"
+  remove_icons
+  [[ ! -e "${prefix_root}/scalable/apps/${APP_NAME}.svg" ]] \
+    || fail "self-test: prefix svg icon survived remove_icons"
+  for sz in 48 256 512; do
+    [[ ! -e "${prefix_root}/${sz}x${sz}/apps/${APP_NAME}.png" ]] \
+      || fail "self-test: prefix ${sz}x${sz} icon survived remove_icons"
+  done
+  INSTALL_DIR="$saved_install"
 
   do_uninstall gui
   [[ ! -e "$gui_desk" ]] || fail "self-test: window launcher survived uninstall"
@@ -1067,12 +1314,23 @@ PY
   [[ -e "$desk" ]] || fail "self-test: terminal launcher was removed with the window"
   [[ -e "${CONFIG_DIR}/${THEME_FILE}" ]] \
     || fail "self-test: theme was removed with the window"
+  [[ -f "$icon_svg" ]] \
+    || fail "self-test: shared icons were removed with the window while the terminal remains"
+  for sz in 48 256 512; do
+    [[ -f "${icon_root}/${sz}x${sz}/apps/${APP_NAME}.png" ]] \
+      || fail "self-test: shared ${sz}x${sz} icon was removed with the window"
+  done
 
   do_uninstall tui
   [[ ! -e "$desk" ]] || fail "self-test: launcher survived uninstall"
   [[ ! -e "$bin_path" ]] || fail "self-test: binary survived uninstall"
   [[ -e "${CONFIG_DIR}/${THEME_FILE}" ]] \
     || fail "self-test: theme was removed"
+  [[ ! -e "$icon_svg" ]] || fail "self-test: svg icon survived full uninstall"
+  for sz in 48 256 512; do
+    [[ ! -e "${icon_root}/${sz}x${sz}/apps/${APP_NAME}.png" ]] \
+      || fail "self-test: ${sz}x${sz} icon survived full uninstall"
+  done
 
   local quoted
   quoted="$(desktop_quote '/tmp/a b%c$"')" || fail "self-test: quote rejected a normal path"
@@ -1101,6 +1359,8 @@ PY
   [[ -f "$spaced_desk" ]] || fail "self-test: spaced launcher name was not written"
   grep -F "Exec=$(desktop_quote "${INSTALL_DIR}/dd ftp")" "$spaced_desk" >/dev/null \
     || fail "self-test: spaced Exec was not quoted"
+  grep -F "Icon=${APP_NAME}" "$spaced_desk" >/dev/null \
+    || fail "self-test: spaced launcher Icon is not ${APP_NAME}"
 
   do_uninstall tui
   [[ ! -e "$spaced_desk" ]] || fail "self-test: spaced launcher survived uninstall"
@@ -1224,6 +1484,7 @@ main() {
     if [[ "$(detect_os)" == "linux" ]]; then
       printf 'launcher:    %s\n' "$(desktop_path)"
       printf 'window ln:   %s\n' "$(gui_desktop_path)"
+      printf 'icons:       %s\n' "$(icons_dir)"
     else
       printf 'launcher:    desktop files are Linux-only\n'
     fi

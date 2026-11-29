@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.10.1] - 2026-11-28
+
+### Added
+- The installer copies the approved desktop icon (SVG and 48/256/512 PNGs) into the hicolor theme and sets `Icon=dd_ftp` on both launchers. Release archives include `assets/icons/`, so a curl install can find them.
+
 ## [1.10.0] - 2026-11-27
 
 ### Added

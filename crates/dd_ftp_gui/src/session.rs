@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
-use dd_ftp_core::{ConnectionInfo, EntryKind, FileEntry, Protocol, RemoteSession};
+use dd_ftp_core::{ConnectionInfo, EntryKind, FileEntry, Protocol, RemoteSession, new_file_exists};
 use dd_ftp_ftp::UnifiedFtpSession;
 use dd_ftp_protocols::{HostKeyOffer, SftpSession};
 
@@ -95,6 +95,24 @@ impl FakeTree {
     }
 
     pub fn create_empty(&mut self, path: &str) -> Result<()> {
+        let parent = parent_remote(path);
+        let name = base_name(path);
+        if name.is_empty() || !self.dirs.contains_key(&parent) {
+            anyhow::bail!("failed to create remote file: {path}");
+        }
+        let listed = self
+            .dirs
+            .get(&parent)
+            .is_some_and(|rows| rows.iter().any(|entry| entry.name == name));
+        if listed || self.files.contains_key(path) || self.dirs.contains_key(path) {
+            anyhow::bail!("{}", new_file_exists(&name));
+        }
+        self.files.insert(path.to_string(), Vec::new());
+        self.upsert_file(path, 0);
+        Ok(())
+    }
+
+    pub fn replace_empty(&mut self, path: &str) -> Result<()> {
         let parent = parent_remote(path);
         let name = base_name(path);
         if name.is_empty() || !self.dirs.contains_key(&parent) || self.dirs.contains_key(path) {
@@ -370,7 +388,7 @@ impl FakeState {
 
 #[derive(Debug)]
 pub enum FsOp {
-    CreateFile { path: String },
+    CreateFile { path: String, replace: bool },
     CreateDir { path: String },
     Rename { from: String, to: String },
     RemoveFile { path: String },
@@ -626,7 +644,13 @@ fn fake_operate(fake: &mut FakeState, op: FsOp) -> Result<()> {
     }
     let mut tree = fake.tree.lock().unwrap_or_else(|err| err.into_inner());
     match op {
-        FsOp::CreateFile { path } => tree.create_empty(&path),
+        FsOp::CreateFile { path, replace } => {
+            if replace {
+                tree.replace_empty(&path)
+            } else {
+                tree.create_empty(&path)
+            }
+        }
         FsOp::CreateDir { path } => tree.make_dir(&path),
         FsOp::Rename { from, to } => tree.rename_entry(&from, &to),
         FsOp::RemoveFile { path } => {
@@ -643,11 +667,19 @@ fn fake_operate(fake: &mut FakeState, op: FsOp) -> Result<()> {
 
 async fn live_operate(session: &mut LiveSession, op: FsOp) -> Result<()> {
     match (session, op) {
-        (LiveSession::Sftp(session), FsOp::CreateFile { path }) => {
-            session.create_empty_file(&path).await
+        (LiveSession::Sftp(session), FsOp::CreateFile { path, replace }) => {
+            if replace {
+                session.create_empty_file(&path).await
+            } else {
+                session.create_empty_exclusive(&path).await
+            }
         }
-        (LiveSession::Ftp(session), FsOp::CreateFile { path }) => {
-            session.create_empty_file(&path).await
+        (LiveSession::Ftp(session), FsOp::CreateFile { path, replace }) => {
+            if replace {
+                session.create_empty_file(&path).await
+            } else {
+                session.create_empty_file_if_absent(&path).await
+            }
         }
         (LiveSession::Sftp(session), FsOp::CreateDir { path }) => session.create_dir(&path).await,
         (LiveSession::Ftp(session), FsOp::CreateDir { path }) => session.create_dir(&path).await,

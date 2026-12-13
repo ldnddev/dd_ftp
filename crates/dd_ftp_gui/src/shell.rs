@@ -182,6 +182,8 @@ struct HostKeyPrompt {
 
 enum FilePrompt {
     Create { folder: bool, field: TextField },
+    CreateCollision { name: String, path: String },
+    CreateReplace { name: String, path: String },
     Rename { field: TextField },
     Chmod { path: String, field: TextField },
     Delete { jobs: VecDeque<PendingDelete> },
@@ -1051,7 +1053,9 @@ impl Shell {
             FilePrompt::Delete { .. }
             | FilePrompt::EditLarge
             | FilePrompt::EditBinary
-            | FilePrompt::EditConflict => None,
+            | FilePrompt::EditConflict
+            | FilePrompt::CreateCollision { .. }
+            | FilePrompt::CreateReplace { .. } => None,
         }
     }
 
@@ -1557,6 +1561,23 @@ impl Shell {
                     let message = session::redact(&err, self.password_secret());
                     self.pending_delete.clear();
                     self.fs_delete = false;
+                    if let Some(failure) = dd_ftp_core::parse_new_file_failure(&message) {
+                        match failure {
+                            dd_ftp_core::NewFileFailure::Exists(name) => {
+                                let path = session::join_remote(&self.remote_cwd, &name)
+                                    .unwrap_or_else(|_| name.clone());
+                                self.show_create_collision(name, path);
+                            }
+                            dd_ftp_core::NewFileFailure::Unproven { name, reason } => {
+                                let notice = format!(
+                                    "Couldn't prove {name} is free ({reason}), so nothing was written."
+                                );
+                                self.status = notice.clone();
+                                self.push_toast(notice);
+                            }
+                        }
+                        return;
+                    }
                     self.status = message.clone();
                     self.push_toast(message);
                     return;
@@ -4417,6 +4438,28 @@ impl Shell {
                 type_prompt_field(key, &mut field);
                 self.file_prompt = Some(FilePrompt::Create { folder, field });
             }
+            FilePrompt::CreateCollision { name, path } => match key {
+                "c" => {
+                    self.file_prompt = Some(FilePrompt::Create {
+                        folder: false,
+                        field: selected_name_field(&name),
+                    });
+                }
+                "o" => {
+                    self.file_prompt = Some(FilePrompt::CreateReplace { name, path });
+                }
+                "n" | "escape" => {}
+                _ => {
+                    self.file_prompt = Some(FilePrompt::CreateCollision { name, path });
+                }
+            },
+            FilePrompt::CreateReplace { name, path } => match key {
+                "o" => self.dispatch_new_file(name, path, true),
+                "n" | "escape" => {}
+                _ => {
+                    self.file_prompt = Some(FilePrompt::CreateReplace { name, path });
+                }
+            },
             FilePrompt::Rename { mut field } => {
                 if key == "escape" {
                     return;
@@ -4497,20 +4540,61 @@ impl Shell {
                 return;
             }
         };
-        let ok = if folder {
-            format!("Created folder: {name}")
-        } else {
-            format!("Created file: {name}")
+        if folder {
+            if !self.begin_fs(
+                FsOp::CreateDir { path },
+                format!("Created folder: {name}"),
+                "Creating…",
+            ) {
+                self.file_prompt = Some(FilePrompt::Create {
+                    folder,
+                    field: TextField::from_str(&name),
+                });
+            }
+            return;
+        }
+        let present = self.remote_entries.iter().any(|entry| entry.name == name);
+        let target = match self.active_connection.as_ref().map(|info| info.protocol) {
+            Some(Protocol::Ftp | Protocol::Ftps) => dd_ftp_app::CreateTarget::Ftp,
+            _ => dd_ftp_app::CreateTarget::Sftp,
         };
-        let op = if folder {
-            FsOp::CreateDir { path }
-        } else {
-            FsOp::CreateFile { path }
-        };
-        if !self.begin_fs(op, ok, "Creating…") {
-            self.file_prompt = Some(FilePrompt::Create {
-                folder,
-                field: TextField::from_str(&name),
+        match dd_ftp_app::plan_new_file(target, Some(present)) {
+            dd_ftp_app::NewFilePlan::Collision => self.show_create_collision(name, path),
+            dd_ftp_app::NewFilePlan::Unproven => {
+                let notice = format!("Couldn't prove {name} is free, so nothing was written.");
+                self.status = notice.clone();
+                self.push_toast(notice);
+            }
+            dd_ftp_app::NewFilePlan::Exclusive | dd_ftp_app::NewFilePlan::StorEmpty => {
+                self.dispatch_new_file(name, path, false);
+            }
+        }
+    }
+
+    fn show_create_collision(&mut self, name: String, path: String) {
+        if let Some(index) = self.remote_rows().iter().position(|row| row.name == name) {
+            self.remote_index = index;
+        }
+        self.status = format!("'{name}' already exists.");
+        self.file_prompt = Some(FilePrompt::CreateCollision { name, path });
+    }
+
+    fn dispatch_new_file(&mut self, name: String, path: String, replace: bool) {
+        if !self.begin_fs(
+            FsOp::CreateFile {
+                path: path.clone(),
+                replace,
+            },
+            format!("Created file: {name}"),
+            "Creating…",
+        ) {
+            self.file_prompt = Some(if replace {
+                FilePrompt::CreateReplace { name, path }
+            } else {
+                FilePrompt::Create {
+                    folder: false,
+                    field: TextField::from_str(&name),
+                }
             });
         }
     }
@@ -4940,7 +5024,9 @@ impl Shell {
             FilePrompt::Delete { .. }
             | FilePrompt::EditLarge
             | FilePrompt::EditBinary
-            | FilePrompt::EditConflict => None,
+            | FilePrompt::EditConflict
+            | FilePrompt::CreateCollision { .. }
+            | FilePrompt::CreateReplace { .. } => None,
         }
     }
 
@@ -4973,6 +5059,8 @@ impl Shell {
             FilePrompt::EditBinary => "edit-binary".to_string(),
             FilePrompt::EditConflict => "edit-conflict".to_string(),
             FilePrompt::EditSave { field } => format!("edit-save:{}", field.value),
+            FilePrompt::CreateCollision { name, .. } => format!("create-collision:{name}"),
+            FilePrompt::CreateReplace { name, .. } => format!("create-replace:{name}"),
         })
     }
 
@@ -5018,8 +5106,22 @@ impl Shell {
                 "Save edit as {}. Enter uploads it. Esc keeps the local copy.",
                 field.value
             ),
+            FilePrompt::CreateCollision { name, .. } => format!(
+                "'{name}' already exists. c choose another name, o replace, Esc cancel."
+            ),
+            FilePrompt::CreateReplace { name, .. } => format!(
+                "Replace '{name}'? This overwrites the existing file. o overwrite, Esc cancel."
+            ),
         })
     }
+}
+
+fn selected_name_field(name: &str) -> TextField {
+    let mut field = TextField::from_str(name);
+    if !name.is_empty() {
+        field.anchor = Some(0);
+    }
+    field
 }
 
 impl Focusable for Shell {

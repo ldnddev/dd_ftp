@@ -14,8 +14,8 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use dd_ftp_core::{
-    create_no_follow, ConnectionInfo, CoreError, EntryKind, FileEntry, ProgressCb, Protocol,
-    RemoteSession, TransferJob,
+    create_no_follow, new_file_exists, new_file_unproven, ConnectionInfo, CoreError, EntryKind,
+    FileEntry, ProgressCb, Protocol, RemoteSession, TransferJob,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::rustls::{client::ServerName, ClientConfig, OwnedTrustAnchor, RootCertStore};
@@ -204,8 +204,8 @@ impl UnifiedFtpSession {
             .with_context(|| format!("FTP create directory failed: {path}"))
     }
 
-    /// Create an empty remote file. The bytes come from an empty reader, not a
-    /// path under the system temp directory.
+    /// Confirmed replace. `STOR` truncates an existing name. New File uses
+    /// [`Self::create_empty_file_if_absent`], which lists immediately before `STOR`.
     pub async fn create_empty_file(&mut self, path: &str) -> Result<()> {
         let stream = self.stream.as_mut().context("not connected")?;
         cwd_parent(stream, path).await?;
@@ -214,6 +214,42 @@ impl UnifiedFtpSession {
             .put(&name, &mut tokio::io::empty())
             .await
             .with_context(|| format!("FTP create file failed: {path}"))
+    }
+
+    /// Create an empty file only when a listing of the parent proves the name is
+    /// absent. A failed listing does not `STOR`. FTP has no exclusive create, so a
+    /// name that appears between this list and `STOR` can still be replaced by the
+    /// server. The list and the write stay in this task so that window is one round trip.
+    pub async fn create_empty_file_if_absent(&mut self, path: &str) -> Result<()> {
+        let stream = self.stream.as_mut().context("not connected")?;
+        cwd_parent(stream, path).await?;
+        let name = file_name_of(path);
+        let listed = match stream.list(None).await {
+            Ok(lines) => {
+                let names = parse_list_entries(".", lines)
+                    .into_iter()
+                    .map(|entry| entry.name)
+                    .collect::<Vec<_>>();
+                Some(names)
+            }
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "{}",
+                    new_file_unproven(&name, &err.to_string())
+                ));
+            }
+        };
+        match ftp_empty_create(listed.as_deref(), &name) {
+            FtpEmptyCreate::Write => stream
+                .put(&name, &mut tokio::io::empty())
+                .await
+                .with_context(|| format!("FTP create file failed: {path}")),
+            FtpEmptyCreate::Exists => Err(anyhow::anyhow!("{}", new_file_exists(&name))),
+            FtpEmptyCreate::Unproven => Err(anyhow::anyhow!(
+                "{}",
+                new_file_unproven(&name, "listing failed")
+            )),
+        }
     }
 
     pub async fn upload(&mut self, job: &TransferJob) -> Result<()> {
@@ -400,6 +436,22 @@ async fn cwd_parent(stream: &mut async_ftp::FtpStream, remote_path: &str) -> Res
             .with_context(|| format!("FTP cwd failed: {parent}"))?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FtpEmptyCreate {
+    Write,
+    Exists,
+    Unproven,
+}
+
+/// `names == None` means the listing failed. That must not become a `STOR`.
+pub(crate) fn ftp_empty_create(names: Option<&[String]>, name: &str) -> FtpEmptyCreate {
+    match names {
+        None => FtpEmptyCreate::Unproven,
+        Some(names) if names.iter().any(|entry| entry == name) => FtpEmptyCreate::Exists,
+        Some(_) => FtpEmptyCreate::Write,
+    }
 }
 
 fn file_name_of(remote_path: &str) -> String {
@@ -689,6 +741,27 @@ fn naive_utc(year: i32, month: u32, day: u32, hour: u32, min: u32) -> Option<Dat
 mod parse_list_tests {
     use super::*;
     use chrono::{Datelike, Timelike};
+
+    #[test]
+    fn ftp_empty_create_refuses_a_present_name_and_a_failed_list() {
+        let names = vec!["keep.txt".to_string(), "other.txt".to_string()];
+        assert_eq!(
+            super::ftp_empty_create(Some(&names), "keep.txt"),
+            super::FtpEmptyCreate::Exists
+        );
+        assert_eq!(
+            super::ftp_empty_create(Some(&names), "fresh.txt"),
+            super::FtpEmptyCreate::Write
+        );
+        assert_eq!(
+            super::ftp_empty_create(None, "keep.txt"),
+            super::FtpEmptyCreate::Unproven
+        );
+        assert_eq!(
+            super::ftp_empty_create(Some(&[]), "keep.txt"),
+            super::FtpEmptyCreate::Write
+        );
+    }
 
     #[test]
     fn parent_cwd_target_skips_a_bare_name_and_keeps_a_denied_parent() {

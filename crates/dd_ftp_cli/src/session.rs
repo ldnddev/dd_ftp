@@ -15,7 +15,8 @@ use dd_ftp_app::{
     OverwritePolicy, OverwritePrompt, PendingFile, PromptKind, SelectPolicy, TextPromptKind, Toast,
 };
 use dd_ftp_core::{
-    ConnectionInfo, FileEntry, Protocol, RemoteSession, TransferDirection, TransferJob,
+    parse_new_file_failure, ConnectionInfo, FileEntry, NewFileFailure, Protocol, RemoteSession,
+    TransferDirection, TransferJob,
 };
 use dd_ftp_ftp::UnifiedFtpSession;
 use dd_ftp_protocols::SftpSession;
@@ -817,10 +818,29 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                     }
                 }
                 Err(err) => {
-                    reduce(app, Action::ShowError(format!("{err}")));
                     if kind == FsKind::Delete {
                         runtime.pending_delete.clear();
                     }
+                    if kind == FsKind::CreateFile {
+                        if let Some(failure) = parse_new_file_failure(&err.to_string()) {
+                            match failure {
+                                NewFileFailure::Exists(name) => {
+                                    show_create_collision(app, &name);
+                                }
+                                NewFileFailure::Unproven { name, reason } => {
+                                    reduce(
+                                        app,
+                                        Action::SetStatus(format!(
+                                            "Couldn't prove {name} is free ({reason}), so nothing was written."
+                                        )),
+                                    );
+                                }
+                            }
+                            maybe_resume_drain(app, runtime);
+                            return;
+                        }
+                    }
+                    reduce(app, Action::ShowError(format!("{err}")));
                     maybe_resume_drain(app, runtime);
                 }
             }
@@ -1941,6 +1961,40 @@ fn drain_mkdir_next(app: &mut AppState, runtime: &mut Runtime) {
         return;
     };
     request_fs(app, runtime, FsKind::CreateFolder, path);
+}
+
+pub(crate) fn show_create_collision(app: &mut AppState, name: &str) {
+    reduce(
+        app,
+        Action::ShowChoicePrompt(ChoicePromptKind::CreateCollision),
+    );
+    app.prompt_target = Some(name.to_string());
+    select_visible_name(app, name);
+    reduce(app, Action::SetStatus(format!("'{name}' already exists.")));
+}
+
+fn select_visible_name(app: &mut AppState, name: &str) {
+    match app.focus {
+        FocusPane::Local => {
+            if let Some(index) = app
+                .visible_local()
+                .iter()
+                .position(|entry| entry.name == name)
+            {
+                app.selected_local = index;
+            }
+        }
+        FocusPane::Remote => {
+            if let Some(index) = app
+                .visible_remote()
+                .iter()
+                .position(|entry| entry.name == name)
+            {
+                app.selected_remote = index;
+            }
+        }
+        FocusPane::Queue => {}
+    }
 }
 
 pub(crate) fn show_overwrite_prompt(app: &mut AppState, runtime: &Runtime) {

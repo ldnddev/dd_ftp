@@ -2,12 +2,19 @@ pub mod connection;
 pub mod error;
 pub mod filesystem;
 pub mod local_open;
+pub mod new_file;
 pub mod traits;
 pub mod transfer;
 
 pub use connection::{ConnectionInfo, Protocol};
 pub use error::CoreError;
 pub use filesystem::{EntryKind, FileEntry};
-pub use local_open::{create_no_follow, create_private_new, open_append_no_follow};
+pub use local_open::{
+    create_no_follow, create_private_new, create_user_new, open_append_no_follow,
+};
+pub use new_file::{
+    new_file_exists, new_file_unproven, parse_new_file_failure, NewFileFailure,
+    NEW_FILE_EXISTS_PREFIX, NEW_FILE_UNPROVEN_PREFIX,
+};
 pub use traits::{ProgressCb, RemoteSession};
 pub use transfer::{TransferDirection, TransferJob, TransferStatus};

@@ -1170,6 +1170,34 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
                             )]),
                         ],
                     ),
+                    ChoicePromptKind::CreateCollision => (
+                        " New file ",
+                        vec![
+                            Line::from(vec![Span::styled(
+                                format!("'{target}' already exists."),
+                                Style::default().fg(t.warning),
+                            )]),
+                            Line::from(""),
+                            Line::from(vec![Span::styled(
+                                "c choose another name | o replace | Esc cancel",
+                                Style::default().fg(t.warning),
+                            )]),
+                        ],
+                    ),
+                    ChoicePromptKind::CreateReplace => (
+                        " Replace file ",
+                        vec![
+                            Line::from(vec![Span::styled(
+                                format!("Replace '{target}'? This overwrites the existing file."),
+                                Style::default().fg(t.modal_labels),
+                            )]),
+                            Line::from(""),
+                            Line::from(vec![Span::styled(
+                                "o overwrite | Esc cancel",
+                                Style::default().fg(t.warning),
+                            )]),
+                        ],
+                    ),
                     ChoicePromptKind::HostKey => {
                         let hk = app.host_key.as_ref();
                         let host = hk.map(|h| h.host.as_str()).unwrap_or("");

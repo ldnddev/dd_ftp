@@ -19,6 +19,20 @@ pub fn open_append_no_follow(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
+/// Create a new file for the user. Fails if `path` already exists, including as a symlink.
+///
+/// Mode follows the process umask. This is New File, not a private transfer temp.
+pub fn create_user_new(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nofollow_flag());
+    }
+    opts.open(path)
+}
+
 /// Create a new owner-only file. Fails if `path` already exists, including as a symlink.
 pub fn create_private_new(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
@@ -128,6 +142,35 @@ mod tests {
         use std::io::Write;
         file.write_all(b"ok").unwrap();
         assert_eq!(std::fs::read(&created).unwrap(), b"ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_user_new_keeps_existing_bytes() {
+        let dir = scratch("user-new");
+        let path = dir.join("keep.txt");
+        std::fs::write(&path, b"exact-bytes").unwrap();
+        let err = create_user_new(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"exact-bytes");
+
+        let fresh = dir.join("fresh.txt");
+        let mut file = create_user_new(&fresh).unwrap();
+        use std::io::Write;
+        file.write_all(b"new").unwrap();
+        drop(file);
+        let err = create_user_new(&fresh).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"new");
+
+        let target = dir.join("target");
+        std::fs::write(&target, b"secret").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = create_user_new(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"secret");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

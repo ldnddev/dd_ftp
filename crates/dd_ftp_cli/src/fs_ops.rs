@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use dd_ftp_app::{reduce, Action, AppState};
-use dd_ftp_core::RemoteSession;
+use dd_ftp_app::{plan_new_file, reduce, Action, AppState, CreateTarget, NewFilePlan};
+use dd_ftp_core::{new_file_exists, FileEntry, RemoteSession};
 
 use crate::paths::safe_local_child;
 use crate::paths::safe_remote_child;
@@ -29,6 +29,14 @@ pub(crate) fn chmod(app: &mut AppState, runtime: &mut Runtime, path: &str, mode:
 }
 
 pub(crate) fn create_file(app: &mut AppState, runtime: &mut Runtime, name: &str) {
+    start_new_file(app, runtime, name, false);
+}
+
+pub(crate) fn replace_new_file(app: &mut AppState, runtime: &mut Runtime, name: &str) {
+    start_new_file(app, runtime, name, true);
+}
+
+fn start_new_file(app: &mut AppState, runtime: &mut Runtime, name: &str, replace: bool) {
     if io_busy(runtime) {
         return;
     }
@@ -41,14 +49,33 @@ pub(crate) fn create_file(app: &mut AppState, runtime: &mut Runtime, name: &str)
                     return;
                 }
             };
+            if !replace {
+                let present = local_name_present(&path, &app.local_entries, name);
+                if !accept_new_file_plan(app, name, CreateTarget::Local, present) {
+                    return;
+                }
+            }
             runtime.begin_fs(
                 app,
                 FsKind::CreateFile,
                 false,
                 format!("Created file: {name}"),
             );
+            let file_name = name.to_string();
             runtime.spawn_local_fs(FsKind::CreateFile, move || {
-                std::fs::File::create(&path).map(|_| ()).map_err(Into::into)
+                if replace {
+                    dd_ftp_core::create_no_follow(&path)
+                        .map(|_| ())
+                        .map_err(Into::into)
+                } else {
+                    match dd_ftp_core::create_user_new(&path) {
+                        Ok(_) => Ok(()),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            Err(anyhow::anyhow!("{}", new_file_exists(&file_name)))
+                        }
+                        Err(err) => Err(err.into()),
+                    }
+                }
             });
         }
         dd_ftp_app::FocusPane::Remote => {
@@ -63,6 +90,20 @@ pub(crate) fn create_file(app: &mut AppState, runtime: &mut Runtime, name: &str)
                     return;
                 }
             };
+            let target = match runtime.handle {
+                Some(SessionHandle::Ftp(_)) => CreateTarget::Ftp,
+                Some(SessionHandle::Sftp(_)) => CreateTarget::Sftp,
+                None => {
+                    reduce(app, Action::SetStatus("Not connected".to_string()));
+                    return;
+                }
+            };
+            if !replace {
+                let present = remote_name_present(&app.remote_entries, name);
+                if !accept_new_file_plan(app, name, target, present) {
+                    return;
+                }
+            }
             runtime.begin_fs(
                 app,
                 FsKind::CreateFile,
@@ -72,8 +113,20 @@ pub(crate) fn create_file(app: &mut AppState, runtime: &mut Runtime, name: &str)
             runtime.spawn_remote_fs(FsKind::CreateFile, move |handle| async move {
                 let mut handle = handle;
                 let result = match &mut handle {
-                    Some(SessionHandle::Ftp(f)) => f.create_empty_file(&path).await,
-                    Some(SessionHandle::Sftp(s)) => s.create_empty_file(&path).await,
+                    Some(SessionHandle::Ftp(f)) => {
+                        if replace {
+                            f.create_empty_file(&path).await
+                        } else {
+                            f.create_empty_file_if_absent(&path).await
+                        }
+                    }
+                    Some(SessionHandle::Sftp(s)) => {
+                        if replace {
+                            s.create_empty_file(&path).await
+                        } else {
+                            s.create_empty_exclusive(&path).await
+                        }
+                    }
                     None => Err(anyhow::anyhow!("not connected")),
                 };
                 (handle, result)
@@ -81,6 +134,45 @@ pub(crate) fn create_file(app: &mut AppState, runtime: &mut Runtime, name: &str)
         }
         _ => {}
     }
+}
+
+fn accept_new_file_plan(
+    app: &mut AppState,
+    name: &str,
+    target: CreateTarget,
+    present: Option<bool>,
+) -> bool {
+    match plan_new_file(target, present) {
+        NewFilePlan::Exclusive | NewFilePlan::StorEmpty => true,
+        NewFilePlan::Collision => {
+            crate::session::show_create_collision(app, name);
+            false
+        }
+        NewFilePlan::Unproven => {
+            reduce(
+                app,
+                Action::SetStatus(format!(
+                    "Couldn't prove {name} is free, so nothing was written."
+                )),
+            );
+            false
+        }
+    }
+}
+
+fn local_name_present(path: &Path, entries: &[FileEntry], name: &str) -> Option<bool> {
+    if entries.iter().any(|entry| entry.name == name) {
+        return Some(true);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Some(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn remote_name_present(entries: &[FileEntry], name: &str) -> Option<bool> {
+    Some(entries.iter().any(|entry| entry.name == name))
 }
 
 pub(crate) fn create_folder(app: &mut AppState, runtime: &mut Runtime, name: &str) {

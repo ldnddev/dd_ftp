@@ -1246,6 +1246,86 @@ fn remote_create_rename_chmod_and_delete_round_trip(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn new_file_keeps_existing_remote_bytes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = trusted_tree();
+    tree.lock().unwrap().put_bytes("/keep.txt", b"exact-bytes");
+    let shell = mount(cx, edit_options(dir.path(), std::sync::Arc::clone(&tree)));
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.handle_key("2", cx);
+        shell.handle_key("n", cx);
+        type_text(shell, cx, "keep.txt");
+        shell.handle_key("enter", cx);
+        let text = until(shell, "create-collision:keep.txt");
+        assert!(text.contains("create-collision:keep.txt"), "{text}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/keep.txt"),
+            Some(&b"exact-bytes"[..]),
+            "{text}"
+        );
+        shell.handle_key("o", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("create-replace:keep.txt"), "{text}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/keep.txt"),
+            Some(&b"exact-bytes"[..])
+        );
+        shell.handle_key("escape", cx);
+        let text = shell.visible_text();
+        assert!(!text.contains("create-replace:"), "{text}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/keep.txt"),
+            Some(&b"exact-bytes"[..]),
+            "{text}"
+        );
+    });
+}
+
+#[gpui::test]
+fn new_file_keeps_bytes_that_appear_before_the_write(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = trusted_tree();
+    {
+        let mut locked = tree.lock().unwrap();
+        locked.put_bytes("/keep.txt", b"exact-bytes");
+        locked
+            .dirs
+            .get_mut("/")
+            .unwrap()
+            .retain(|entry| entry.name != "keep.txt");
+    }
+    let shell = mount(cx, edit_options(dir.path(), std::sync::Arc::clone(&tree)));
+    shell.update(cx, |shell, cx| {
+        let mut info = secret_form(Protocol::Ftp);
+        info.port = 21;
+        shell.fill_quick_connect(&info);
+        shell.handle_key("c", cx);
+        let text = until(shell, "Connected via FTP");
+        assert!(text.contains("Connected via FTP"), "{text}");
+        shell.handle_key("2", cx);
+        shell.handle_key("n", cx);
+        type_text(shell, cx, "keep.txt");
+        shell.handle_key("enter", cx);
+        let text = until(shell, "create-collision:keep.txt");
+        assert!(text.contains("create-collision:keep.txt"), "{text}");
+        assert!(!text.contains("NEW_FILE_EXISTS"), "{text}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/keep.txt"),
+            Some(&b"exact-bytes"[..]),
+            "{text}"
+        );
+        shell.handle_key("c", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("create:file:keep.txt"), "{text}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/keep.txt"),
+            Some(&b"exact-bytes"[..])
+        );
+    });
+}
+
+#[gpui::test]
 fn path_escape_rejects_a_remote_name(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let tree = trusted_tree();

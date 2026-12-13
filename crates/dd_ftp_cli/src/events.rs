@@ -288,6 +288,44 @@ pub(crate) fn handle_key(
             }
             return Ok(LoopControl::Continue);
         }
+        if kind == ChoicePromptKind::CreateCollision {
+            match key.code {
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    let name = app.prompt_target.clone().unwrap_or_default();
+                    reduce(app, Action::CancelPrompt);
+                    app.show_prompt = true;
+                    app.prompt_kind = Some(PromptKind::Text(TextPromptKind::CreateFile));
+                    let mut field = dd_ftp_app::TextField::from_str(&name);
+                    field.anchor = Some(0);
+                    app.prompt_value = field;
+                }
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    reduce(
+                        app,
+                        Action::ShowChoicePrompt(ChoicePromptKind::CreateReplace),
+                    );
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    reduce(app, Action::CancelPrompt);
+                }
+                _ => {}
+            }
+            return Ok(LoopControl::Continue);
+        }
+        if kind == ChoicePromptKind::CreateReplace {
+            match key.code {
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    let name = app.prompt_target.clone().unwrap_or_default();
+                    reduce(app, Action::ConfirmPrompt);
+                    crate::fs_ops::replace_new_file(app, runtime, &name);
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    reduce(app, Action::CancelPrompt);
+                }
+                _ => {}
+            }
+            return Ok(LoopControl::Continue);
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                 if kind == ChoicePromptKind::ConfirmDelete {
@@ -323,6 +361,7 @@ pub(crate) fn handle_key(
                     reduce(app, Action::ConfirmPrompt);
                 }
                 ChoicePromptKind::Overwrite | ChoicePromptKind::EditConflict => {}
+                ChoicePromptKind::CreateCollision | ChoicePromptKind::CreateReplace => {}
                 ChoicePromptKind::ConfirmEditLarge => {
                     reduce(app, Action::ConfirmPrompt);
                     crate::session::begin_edit_download(app, runtime);
@@ -2179,6 +2218,172 @@ fn jump_focused(app: &mut AppState, layout: &LayoutMap, jump: Jump) {
             };
             reduce(app, Action::SelectIndex { pane, index });
         }
+    }
+}
+
+#[cfg(test)]
+mod new_file_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::session::test_runtime;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use dd_ftp_app::{ChoicePromptKind, PromptKind, TextPromptKind};
+    use dd_ftp_core::EntryKind;
+
+    fn unique_temp(prefix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn local_file(name: &str, path: &std::path::Path, kind: EntryKind) -> dd_ftp_core::FileEntry {
+        dd_ftp_core::FileEntry {
+            name: name.to_string(),
+            path: path.display().to_string(),
+            kind,
+            size: 0,
+            modified: None,
+            permissions: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn new_file_keeps_bytes_when_the_name_exists_or_appears() {
+        let dir = unique_temp("dd_ftp_new_file");
+        let keep = dir.join("keep.txt");
+        std::fs::write(&keep, b"exact-bytes").unwrap();
+        let mut app = AppState::default();
+        app.set_focus(FocusPane::Local);
+        app.local_cwd = dir.to_string_lossy().into_owned();
+        app.local_entries = vec![
+            local_file(".", &dir, EntryKind::Directory),
+            local_file("keep.txt", &keep, EntryKind::File),
+        ];
+        let (mut runtime, mut rx) = test_runtime();
+        crate::fs_ops::create_file(&mut app, &mut runtime, "keep.txt");
+        assert!(runtime.in_flight.is_none());
+        assert!(matches!(
+            app.prompt_kind,
+            Some(PromptKind::Choice(ChoicePromptKind::CreateCollision))
+        ));
+        assert_eq!(app.prompt_target.as_deref(), Some("keep.txt"));
+        assert_eq!(
+            app.selected_local_entry().map(|entry| entry.name.as_str()),
+            Some("keep.txt")
+        );
+        assert_eq!(std::fs::read(&keep).unwrap(), b"exact-bytes");
+
+        let layout = LayoutMap::default();
+        super::handle_key(
+            &mut app,
+            &mut runtime,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            &layout,
+        )
+        .unwrap();
+        assert!(matches!(
+            app.prompt_kind,
+            Some(PromptKind::Text(TextPromptKind::CreateFile))
+        ));
+        assert_eq!(app.prompt_value.value, "keep.txt");
+        assert_eq!(app.prompt_value.anchor, Some(0));
+        assert_eq!(std::fs::read(&keep).unwrap(), b"exact-bytes");
+
+        reduce(&mut app, Action::CancelPrompt);
+        app.local_entries.retain(|entry| entry.name != "keep.txt");
+        crate::fs_ops::create_file(&mut app, &mut runtime, "keep.txt");
+        assert!(runtime.in_flight.is_none());
+        assert!(matches!(
+            app.prompt_kind,
+            Some(PromptKind::Choice(ChoicePromptKind::CreateCollision))
+        ));
+        assert_eq!(std::fs::read(&keep).unwrap(), b"exact-bytes");
+
+        reduce(&mut app, Action::CancelPrompt);
+        crate::fs_ops::create_file(&mut app, &mut runtime, "fresh.txt");
+        assert!(runtime.in_flight.is_some());
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("create finished")
+            .expect("create message");
+        match &msg {
+            crate::session::IoMessage::FsDone { result, .. } => {
+                assert!(result.is_ok(), "{result:?}");
+            }
+            _ => panic!("expected FsDone"),
+        }
+        crate::session::handle_io_message(&mut app, &mut runtime, msg);
+        assert_eq!(std::fs::read(dir.join("fresh.txt")).unwrap(), b"");
+        assert_eq!(std::fs::read(&keep).unwrap(), b"exact-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn replace_confirm_overwrites_and_cancel_keeps_bytes() {
+        let dir = unique_temp("dd_ftp_new_file_replace");
+        let keep = dir.join("keep.txt");
+        std::fs::write(&keep, b"exact-bytes").unwrap();
+        let mut app = AppState::default();
+        app.set_focus(FocusPane::Local);
+        app.local_cwd = dir.to_string_lossy().into_owned();
+        app.local_entries = vec![local_file("keep.txt", &keep, dd_ftp_core::EntryKind::File)];
+        let (mut runtime, mut rx) = test_runtime();
+        let layout = LayoutMap::default();
+        crate::fs_ops::create_file(&mut app, &mut runtime, "keep.txt");
+        super::handle_key(
+            &mut app,
+            &mut runtime,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &layout,
+        )
+        .unwrap();
+        assert!(app.prompt_kind.is_none());
+        assert_eq!(std::fs::read(&keep).unwrap(), b"exact-bytes");
+
+        crate::fs_ops::create_file(&mut app, &mut runtime, "keep.txt");
+        super::handle_key(
+            &mut app,
+            &mut runtime,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            &layout,
+        )
+        .unwrap();
+        assert!(matches!(
+            app.prompt_kind,
+            Some(PromptKind::Choice(ChoicePromptKind::CreateReplace))
+        ));
+        assert_eq!(std::fs::read(&keep).unwrap(), b"exact-bytes");
+        assert!(runtime.in_flight.is_none());
+
+        super::handle_key(
+            &mut app,
+            &mut runtime,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            &layout,
+        )
+        .unwrap();
+        assert!(runtime.in_flight.is_some());
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("replace finished")
+            .expect("replace message");
+        match &msg {
+            crate::session::IoMessage::FsDone { result, .. } => {
+                assert!(result.is_ok(), "{result:?}");
+            }
+            _ => panic!("expected FsDone"),
+        }
+        crate::session::handle_io_message(&mut app, &mut runtime, msg);
+        assert_eq!(std::fs::read(&keep).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -133,6 +133,10 @@ pub enum ChoicePromptKind {
     ConfirmEditLarge,
     ConfirmEditBinary,
     EditConflict,
+    /// New File found an existing name. Choose another name, replace, or cancel.
+    CreateCollision,
+    /// Confirmed replace of a New File collision. Overwrite or cancel.
+    CreateReplace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

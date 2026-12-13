@@ -17,7 +17,9 @@ use dd_ftp_core::{
     create_no_follow, create_private_new, open_append_no_follow, ConnectionInfo, EntryKind,
     FileEntry, ProgressCb, RemoteSession, TransferJob,
 };
-use ssh2::{CheckResult, FileStat, HashType, HostKeyType, KnownHostFileKind, Session};
+use ssh2::{
+    CheckResult, FileStat, HashType, HostKeyType, KnownHostFileKind, OpenFlags, OpenType, Session,
+};
 use uuid::Uuid;
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -173,8 +175,8 @@ pub fn append_known_host(
     if !file.exists() {
         create_known_hosts_0600(file)?;
     }
-    let mut out = open_append_no_follow(file)
-        .with_context(|| format!("cannot append {}", file.display()))?;
+    let mut out =
+        open_append_no_follow(file).with_context(|| format!("cannot append {}", file.display()))?;
     out.write_all(line.as_bytes())?;
     if !line.ends_with('\n') {
         out.write_all(b"\n")?;
@@ -433,12 +435,34 @@ impl SftpSession {
         let sftp = session
             .sftp()
             .context("failed to initialize sftp subsystem")?;
-        // Opening with create truncates or creates the remote file, then the
-        // handle is dropped so the file stays empty. No local temp file.
+        // Confirmed replace only. `Sftp::create` is WRITE|TRUNCATE and would
+        // erase an existing file. New File uses `create_empty_exclusive_sync`.
         let _remote = sftp
             .create(Path::new(path))
             .with_context(|| format!("failed to create remote file: {path}"))?;
         Ok(())
+    }
+
+    fn create_empty_exclusive_sync(session: &Session, path: &str) -> Result<()> {
+        let sftp = session
+            .sftp()
+            .context("failed to initialize sftp subsystem")?;
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path);
+        match sftp.open_mode(
+            Path::new(path),
+            exclusive_create_flags(),
+            0o644,
+            OpenType::File,
+        ) {
+            Ok(_remote) => Ok(()),
+            Err(err) if sftp_already_exists(&err) => {
+                bail!("{}", dd_ftp_core::new_file_exists(name))
+            }
+            Err(err) => Err(err).with_context(|| format!("failed to create remote file: {path}")),
+        }
     }
 
     pub async fn create_empty_file(&self, path: &str) -> Result<()> {
@@ -450,6 +474,17 @@ impl SftpSession {
         })
         .await
         .map_err(|e| anyhow!("join error during create_empty_file: {e}"))?
+    }
+
+    pub async fn create_empty_exclusive(&self, path: &str) -> Result<()> {
+        let inner = self.inner.clone().context("not connected")?;
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let session = lock_session(&inner)?;
+            Self::create_empty_exclusive_sync(&session, &path)
+        })
+        .await
+        .map_err(|e| anyhow!("join error during create_empty_exclusive: {e}"))?
     }
 
     fn set_permissions_sync(session: &Session, path: &str, mode: u32) -> Result<()> {
@@ -776,6 +811,31 @@ impl RemoteSession for SftpSession {
         })
         .await
         .map_err(|e| anyhow!("join error during set_permissions: {e}"))?
+    }
+}
+
+/// New File flags. `EXCLUSIVE` fails when the name exists. `TRUNCATE` is not set.
+pub(crate) fn exclusive_create_flags() -> OpenFlags {
+    OpenFlags::WRITE | OpenFlags::EXCLUSIVE
+}
+
+fn sftp_already_exists(err: &ssh2::Error) -> bool {
+    err.message() == "file already exists"
+}
+
+#[cfg(test)]
+mod exclusive_create_tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_new_file_flags_do_not_truncate() {
+        let flags = exclusive_create_flags();
+        assert!(flags.contains(OpenFlags::EXCLUSIVE));
+        assert!(flags.contains(OpenFlags::WRITE));
+        assert!(!flags.contains(OpenFlags::TRUNCATE));
+        let truncating = OpenFlags::WRITE | OpenFlags::TRUNCATE;
+        assert!(truncating.contains(OpenFlags::TRUNCATE));
+        assert!(!truncating.contains(OpenFlags::EXCLUSIVE));
     }
 }
 

@@ -185,6 +185,7 @@ pub fn walk_local_files(root: &Path, remote_root: &str) -> Result<Vec<PendingFil
                     source_modified: meta.modified().ok().map(DateTime::<Utc>::from),
                     dest_modified: None,
                     delete_source: false,
+                    checked: false,
                 });
             }
         }
@@ -226,6 +227,7 @@ pub fn walk_remote_tree(
                     source_modified: entry.modified,
                     dest_modified: None,
                     delete_source: false,
+                    checked: false,
                 });
             }
         }

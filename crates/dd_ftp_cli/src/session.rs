@@ -11,9 +11,9 @@ use std::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use dd_ftp_app::{
-    is_dot_or_dotdot, reduce, Action, AppState, ChoicePromptKind, FocusPane, HostKeyView,
-    OverwritePolicy, OverwritePrompt, PendingFile, PromptKind, RetryPick, SelectPolicy,
-    TextPromptKind, Toast,
+    destination_name_taken, is_dot_or_dotdot, reduce, Action, AppState, ChoicePromptKind,
+    FocusPane, HostKeyView, OverwritePolicy, OverwritePrompt, PendingFile, PromptKind, RetryPick,
+    SelectPolicy, TextPromptKind, Toast,
 };
 use dd_ftp_core::{
     delete_local_source, parse_new_file_failure, reconnect_offer, retry_status, ConnectionInfo,
@@ -193,6 +193,8 @@ pub(crate) struct Runtime {
     pub edit_session: Option<PendingEdit>,
     pub editor_ready: bool,
     pub edit_check_remote: bool,
+    /// The editor finished while the session was busy. List again before any upload.
+    pub edit_recheck_pending: bool,
     /// The in-flight remote list is a navigation. Refresh and edit recheck leave this false.
     pub commit_remote_cwd: bool,
     /// Remote path requested by a connect. Assigned only after the listing succeeds.
@@ -234,6 +236,7 @@ impl Runtime {
             edit_session: None,
             editor_ready: false,
             edit_check_remote: false,
+            edit_recheck_pending: false,
             commit_remote_cwd: false,
             pending_remote_cwd: None,
             nav_retry: None,
@@ -731,15 +734,7 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                         finish_edit_after_relist(app, runtime, &entries);
                     }
                     Err(err) => {
-                        reduce(
-                            app,
-                            Action::ShowError(format!(
-                                "Could not recheck remote before upload: {err}"
-                            )),
-                        );
-                        if let Some(edit) = runtime.edit_session.clone() {
-                            enqueue_edit_upload(app, runtime, edit.remote_path);
-                        }
+                        show_edit_check_failed(app, runtime, &err.to_string());
                     }
                 }
                 maybe_resume_drain(app, runtime);
@@ -894,10 +889,6 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
         }
         IoMessage::ScanItem { generation, file } => {
             if generation != runtime.generation || runtime.scan_generation != Some(generation) {
-                return;
-            }
-            if app.worker_cancel_requested {
-                enqueue_pending_file(app, file);
                 return;
             }
             apply_scan_item(&mut runtime.pending_scan, file, runtime.scan_delete_source);
@@ -1356,6 +1347,13 @@ pub(crate) fn finish_edit_after_editor(app: &mut AppState, runtime: &mut Runtime
         cancel_edit(app, runtime, false);
         return;
     }
+    start_edit_recheck(app, runtime);
+}
+
+pub(crate) fn start_edit_recheck(app: &mut AppState, runtime: &mut Runtime) {
+    if runtime.edit_session.is_none() {
+        return;
+    }
     if !app.connected {
         if let Some(edit) = &runtime.edit_session {
             reduce(
@@ -1368,21 +1366,43 @@ pub(crate) fn finish_edit_after_editor(app: &mut AppState, runtime: &mut Runtime
         }
         return;
     }
+    if io_busy(runtime) {
+        runtime.edit_recheck_pending = true;
+        reduce(
+            app,
+            Action::SetStatus("Waiting to recheck the remote file".to_string()),
+        );
+        return;
+    }
     let parent = runtime
         .edit_session
         .as_ref()
-        .map(|e| parent_remote_path(&e.remote_path))
+        .map(|edit| parent_remote_path(&edit.remote_path))
         .unwrap_or_else(|| app.remote_cwd.clone());
-    if io_busy(runtime) {
-        if let Some(edit) = runtime.edit_session.clone() {
-            enqueue_edit_upload(app, runtime, edit.remote_path);
-        }
-        return;
-    }
+    runtime.edit_recheck_pending = false;
     runtime.edit_check_remote = true;
     runtime.list_ok_status = None;
     runtime.list_err_prefix = "Remote list failed".to_string();
     list_remote(app, runtime, parent, SelectPolicy::PreserveName, false);
+}
+
+fn show_edit_check_failed(app: &mut AppState, runtime: &Runtime, detail: &str) {
+    let path = runtime
+        .edit_session
+        .as_ref()
+        .map(|edit| edit.local_path.display().to_string())
+        .unwrap_or_default();
+    app.prompt_target = Some(path.clone());
+    reduce(
+        app,
+        Action::ShowChoicePrompt(ChoicePromptKind::EditCheckFailed),
+    );
+    reduce(
+        app,
+        Action::SetStatus(format!(
+            "Could not recheck the remote file ({detail}). Edit kept at {path}. The check failed, so nothing was uploaded."
+        )),
+    );
 }
 
 pub(crate) fn finish_edit_after_relist(
@@ -1458,6 +1478,7 @@ fn pending_from_entry(
         source_modified: entry.modified,
         dest_modified: None,
         delete_source: false,
+        checked: false,
     })
 }
 
@@ -1691,6 +1712,9 @@ fn remote_basename(path: &str) -> String {
 }
 
 pub(crate) fn enqueue_pending_file(app: &mut AppState, file: PendingFile) {
+    if !file.checked {
+        return;
+    }
     let mut job = TransferJob::new(file.local_path, file.remote_path, file.direction);
     job.size_bytes = file.size_bytes;
     job.delete_source = file.delete_source;
@@ -1703,6 +1727,11 @@ pub(crate) fn enqueue_pending_file(app: &mut AppState, file: PendingFile) {
         app,
         Action::SetStatus(format!("Queue: {} pending", app.queue.pending.len())),
     );
+}
+
+fn enqueue_resolved(app: &mut AppState, mut file: PendingFile) {
+    file.checked = true;
+    enqueue_pending_file(app, file);
 }
 
 /// Retry stays on the job's site. A match goes through the conflict check before a write.
@@ -1799,16 +1828,19 @@ fn settle_cleanups(app: &mut AppState, runtime: &mut Runtime, jobs: Vec<Transfer
     }
 }
 
-/// Move leftover scan files onto parked `queue.pending` without clearing cancel.
+/// Leave unchecked scan rows where they are. Cancel must not make them runnable.
 pub(crate) fn park_pending_scan(app: &mut AppState, runtime: &mut Runtime) {
-    while let Some(file) = runtime.pending_scan.pop_front() {
-        enqueue_pending_file(app, file);
-    }
+    let _ = app;
     runtime.mkdir_queue.clear();
     reset_overwrite_policy(runtime);
 }
 
 pub(crate) fn maybe_resume_drain(app: &mut AppState, runtime: &mut Runtime) {
+    if runtime.edit_recheck_pending && !io_busy(runtime) {
+        runtime.edit_recheck_pending = false;
+        start_edit_recheck(app, runtime);
+        return;
+    }
     if app.worker_cancel_requested {
         return;
     }
@@ -1868,7 +1900,7 @@ pub(crate) fn drain_scan_next(app: &mut AppState, runtime: &mut Runtime) {
                 ) {
                     DrainStep::Enqueue => {
                         runtime.pending_scan.pop_front();
-                        enqueue_pending_file(app, file);
+                        enqueue_resolved(app, file);
                     }
                     DrainStep::Skip => {
                         runtime.pending_scan.pop_front();
@@ -1880,7 +1912,7 @@ pub(crate) fn drain_scan_next(app: &mut AppState, runtime: &mut Runtime) {
                     DrainStep::RenameAuto => {
                         if let Some(mut file) = runtime.pending_scan.pop_front() {
                             apply_auto_rename(app, runtime, &mut file);
-                            enqueue_pending_file(app, file);
+                            enqueue_resolved(app, file);
                         }
                     }
                     _ => return,
@@ -1974,7 +2006,7 @@ fn apply_drain_conflict(
     ) {
         DrainStep::Enqueue => {
             runtime.pending_scan.pop_front();
-            enqueue_pending_file(app, file);
+            enqueue_resolved(app, file);
             drain_scan_next(app, runtime);
         }
         DrainStep::Skip => {
@@ -1985,7 +2017,7 @@ fn apply_drain_conflict(
         DrainStep::RenameAuto => {
             if let Some(mut file) = runtime.pending_scan.pop_front() {
                 apply_auto_rename(app, runtime, &mut file);
-                enqueue_pending_file(app, file);
+                enqueue_resolved(app, file);
             }
             drain_scan_next(app, runtime);
         }
@@ -2037,7 +2069,7 @@ pub(crate) fn handle_drain_mkdir_result(
                     ) {
                         DrainStep::Enqueue => {
                             runtime.pending_scan.pop_front();
-                            enqueue_pending_file(app, file);
+                            enqueue_resolved(app, file);
                         }
                         DrainStep::Skip => {
                             runtime.pending_scan.pop_front();
@@ -2049,7 +2081,7 @@ pub(crate) fn handle_drain_mkdir_result(
                         DrainStep::RenameAuto => {
                             if let Some(mut file) = runtime.pending_scan.pop_front() {
                                 apply_auto_rename(app, runtime, &mut file);
-                                enqueue_pending_file(app, file);
+                                enqueue_resolved(app, file);
                             }
                         }
                         _ => {}
@@ -2077,9 +2109,6 @@ fn drain_mkdir_next(app: &mut AppState, runtime: &mut Runtime) {
         return;
     }
     let Some(path) = runtime.mkdir_queue.front().cloned() else {
-        if let Some(file) = runtime.pending_scan.pop_front() {
-            enqueue_pending_file(app, file);
-        }
         drain_scan_next(app, runtime);
         return;
     };
@@ -2147,7 +2176,7 @@ pub(crate) fn apply_overwrite_choice(
         OverwriteChoice::Overwrite => {
             reduce(app, Action::CancelPrompt);
             if let Some(file) = runtime.pending_scan.pop_front() {
-                enqueue_pending_file(app, file);
+                enqueue_resolved(app, file);
             }
             drain_scan_next(app, runtime);
         }
@@ -2159,7 +2188,7 @@ pub(crate) fn apply_overwrite_choice(
             );
             reduce(app, Action::CancelPrompt);
             if let Some(file) = runtime.pending_scan.pop_front() {
-                enqueue_pending_file(app, file);
+                enqueue_resolved(app, file);
             }
             drain_scan_next(app, runtime);
         }
@@ -2182,7 +2211,7 @@ pub(crate) fn apply_overwrite_choice(
             );
             reduce(app, Action::CancelPrompt);
             if let Some(file) = runtime.pending_scan.pop_front() {
-                enqueue_pending_file(app, file);
+                enqueue_resolved(app, file);
             }
             drain_scan_next(app, runtime);
         }
@@ -2202,7 +2231,7 @@ pub(crate) fn apply_overwrite_choice(
             reduce(app, Action::CancelPrompt);
             if let Some(mut file) = runtime.pending_scan.pop_front() {
                 apply_auto_rename(app, runtime, &mut file);
-                enqueue_pending_file(app, file);
+                enqueue_resolved(app, file);
             }
             drain_scan_next(app, runtime);
         }
@@ -2260,10 +2289,90 @@ pub(crate) fn apply_overwrite_rename(
             }
         }
     }
+    let live;
+    let queued;
+    match file.direction {
+        TransferDirection::Upload => {
+            live = runtime.listed_dest_names.iter().cloned().collect();
+            queued = queued_dest_names(app, runtime, TransferDirection::Upload);
+        }
+        TransferDirection::Download => {
+            let parent = Path::new(&file.local_path)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(&app.local_cwd));
+            live = if parent.join(new_name).exists() {
+                vec![new_name.to_string()]
+            } else {
+                Vec::new()
+            };
+            queued = queued_dest_names(app, runtime, TransferDirection::Download);
+        }
+    }
+    if destination_name_taken(new_name, &live, &queued) {
+        reduce(
+            app,
+            Action::SetStatus(format!(
+                "{new_name} is already in use. Choose another name."
+            )),
+        );
+        return false;
+    }
     if let Some(front) = runtime.pending_scan.front_mut() {
         *front = file;
     }
     true
+}
+
+fn queued_dest_names(
+    app: &AppState,
+    runtime: &Runtime,
+    direction: TransferDirection,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for (index, file) in runtime.pending_scan.iter().enumerate() {
+        if index == 0 || file.direction != direction {
+            continue;
+        }
+        names.push(dest_basename(file));
+    }
+    for job in app.queue.pending.iter().chain(app.queue.active.iter()) {
+        if job.direction != direction {
+            continue;
+        }
+        let path = match direction {
+            TransferDirection::Upload => job.remote_path.as_str(),
+            TransferDirection::Download => job.local_path.as_str(),
+        };
+        names.push(remote_basename(path));
+    }
+    names
+}
+
+fn dest_basename(file: &PendingFile) -> String {
+    match file.direction {
+        TransferDirection::Upload => remote_basename(&file.remote_path),
+        TransferDirection::Download => Path::new(&file.local_path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| remote_basename(&file.local_path)),
+    }
+}
+
+fn job_dest_basenames(app: &AppState, direction: TransferDirection) -> HashSet<String> {
+    app.queue
+        .pending
+        .iter()
+        .chain(app.queue.active.iter())
+        .filter(|job| job.direction == direction)
+        .map(|job| {
+            let path = match direction {
+                TransferDirection::Upload => job.remote_path.as_str(),
+                TransferDirection::Download => job.local_path.as_str(),
+            };
+            remote_basename(path)
+        })
+        .collect()
 }
 
 fn apply_auto_rename(app: &AppState, runtime: &mut Runtime, file: &mut PendingFile) {
@@ -2277,7 +2386,18 @@ fn apply_auto_rename(app: &AppState, runtime: &mut Runtime, file: &mut PendingFi
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| remote_basename(&file.local_path));
-            let unique = uniquify_filename(&name, |candidate| parent.join(candidate).exists());
+            let queued_jobs = job_dest_basenames(app, TransferDirection::Download);
+            let queued_scan: HashSet<String> = runtime
+                .pending_scan
+                .iter()
+                .filter(|item| item.direction == TransferDirection::Download)
+                .map(dest_basename)
+                .collect();
+            let unique = uniquify_filename(&name, |candidate| {
+                parent.join(candidate).exists()
+                    || queued_jobs.contains(candidate)
+                    || queued_scan.contains(candidate)
+            });
             if let Ok(p) = safe_local_child(&parent, &unique) {
                 file.local_path = p.to_string_lossy().to_string();
             }
@@ -2285,13 +2405,16 @@ fn apply_auto_rename(app: &AppState, runtime: &mut Runtime, file: &mut PendingFi
         TransferDirection::Upload => {
             let parent = parent_remote_path(&file.remote_path);
             let name = remote_basename(&file.remote_path);
-            let queued: HashSet<String> = runtime
+            let queued_scan: HashSet<String> = runtime
                 .pending_scan
                 .iter()
-                .map(|f| remote_basename(&f.remote_path))
+                .map(|item| remote_basename(&item.remote_path))
                 .collect();
+            let queued_jobs = job_dest_basenames(app, TransferDirection::Upload);
             let unique = uniquify_filename(&name, |candidate| {
-                runtime.listed_dest_names.contains(candidate) || queued.contains(candidate)
+                runtime.listed_dest_names.contains(candidate)
+                    || queued_scan.contains(candidate)
+                    || queued_jobs.contains(candidate)
             });
             if let Ok(p) = safe_remote_child(&parent, &unique) {
                 runtime.listed_dest_names.insert(unique);
@@ -2459,6 +2582,7 @@ pub(crate) fn walk_local_files(root: &Path, remote_root: &str) -> anyhow::Result
                     source_modified: meta.modified().ok().map(DateTime::<Utc>::from),
                     dest_modified: None,
                     delete_source: false,
+                    checked: false,
                 });
             }
         }
@@ -2553,6 +2677,7 @@ fn push_remote_entries(
                     source_modified: entry.modified,
                     dest_modified: None,
                     delete_source: false,
+                    checked: false,
                 },
             });
         }
@@ -3418,5 +3543,309 @@ mod scan_tests {
         maybe_resume_drain(&mut app, &mut runtime);
         assert_eq!(runtime.pending_scan.len(), 1);
         assert!(app.queue.pending.is_empty());
+    }
+
+    fn edit_file(dir: &std::path::Path) -> (PendingEdit, std::path::PathBuf) {
+        let local = dir.join("notes.txt");
+        std::fs::write(&local, b"edited").unwrap();
+        let edit = PendingEdit {
+            local_path: local.clone(),
+            remote_path: "/notes.txt".into(),
+            remote_modified: None,
+            fingerprint: None,
+            size_bytes: Some(6),
+        };
+        (edit, local)
+    }
+
+    #[test]
+    fn unchecked_file_is_not_enqueued() {
+        let mut app = AppState::default();
+        enqueue_pending_file(&mut app, pending_upload("/tmp/a.txt", "/pub/a.txt"));
+        assert!(app.queue.pending.is_empty());
+    }
+
+    #[test]
+    fn failed_edit_recheck_keeps_the_local_file_until_upload_is_explicit() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use dd_ftp_ui::LayoutMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "dd_ftp_edit_check_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (edit, local) = edit_file(&dir);
+        let mut app = AppState {
+            connected: true,
+            remote_cwd: "/".into(),
+            ..Default::default()
+        };
+        let (mut runtime, _rx) = test_runtime();
+        runtime.edit_session = Some(edit);
+        runtime.edit_check_remote = true;
+        runtime.in_flight = Some(InFlight::List {
+            generation: 1,
+            path: "/".into(),
+        });
+        handle_io_message(
+            &mut app,
+            &mut runtime,
+            IoMessage::ListDone {
+                generation: 1,
+                path: "/".into(),
+                result: Err(anyhow::anyhow!("permission denied")),
+            },
+        );
+        assert!(app.queue.pending.is_empty());
+        assert!(matches!(
+            app.prompt_kind,
+            Some(PromptKind::Choice(
+                dd_ftp_app::ChoicePromptKind::EditCheckFailed
+            ))
+        ));
+        assert_eq!(
+            app.prompt_target.as_deref(),
+            Some(local.display().to_string()).as_deref()
+        );
+        assert!(app.status.contains("check failed"), "{}", app.status);
+        assert!(
+            app.status.contains(&local.display().to_string()),
+            "{}",
+            app.status
+        );
+        assert!(!runtime.edit_recheck_pending);
+
+        let layout = LayoutMap::default();
+        crate::events::handle_key(
+            &mut app,
+            &mut runtime,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &layout,
+        )
+        .unwrap();
+        assert!(app.queue.pending.is_empty());
+
+        crate::events::handle_key(
+            &mut app,
+            &mut runtime,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            &layout,
+        )
+        .unwrap();
+        assert_eq!(app.queue.pending.len(), 1);
+        assert_eq!(app.queue.pending[0].remote_path, "/notes.txt");
+        assert!(app.status.contains("Uploading edit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_local_and_escape_do_not_upload_after_a_failed_check() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use dd_ftp_ui::LayoutMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "dd_ftp_edit_keep_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (edit, local) = edit_file(&dir);
+        let mut app = AppState {
+            connected: true,
+            ..Default::default()
+        };
+        let (mut runtime, _rx) = test_runtime();
+        runtime.edit_session = Some(edit);
+        runtime.edit_check_remote = true;
+        runtime.in_flight = Some(InFlight::List {
+            generation: 1,
+            path: "/".into(),
+        });
+        handle_io_message(
+            &mut app,
+            &mut runtime,
+            IoMessage::ListDone {
+                generation: 1,
+                path: "/".into(),
+                result: Err(anyhow::anyhow!("permission denied")),
+            },
+        );
+        let layout = LayoutMap::default();
+        crate::events::handle_key(
+            &mut app,
+            &mut runtime,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &layout,
+        )
+        .unwrap();
+        assert!(app.queue.pending.is_empty());
+        assert!(runtime.edit_session.is_none());
+        assert!(local.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_edit_waits_for_the_session_and_does_not_upload() {
+        let dir = std::env::temp_dir().join(format!(
+            "dd_ftp_edit_busy_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (edit, _) = edit_file(&dir);
+        let mut app = AppState {
+            connected: true,
+            ..Default::default()
+        };
+        let (mut runtime, _rx) = test_runtime();
+        runtime.edit_session = Some(edit);
+        runtime.in_flight = Some(InFlight::List {
+            generation: 1,
+            path: "/pub".into(),
+        });
+        finish_edit_after_editor(&mut app, &mut runtime, true);
+        assert!(runtime.edit_recheck_pending);
+        assert!(!runtime.edit_check_remote);
+        assert!(app.queue.pending.is_empty());
+        assert!(app.status.contains("Waiting to recheck"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_edit_recheck_starts_a_list_and_does_not_upload() {
+        let dir = std::env::temp_dir().join(format!(
+            "dd_ftp_edit_idle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (edit, _) = edit_file(&dir);
+        let mut app = AppState {
+            connected: true,
+            remote_cwd: "/".into(),
+            ..Default::default()
+        };
+        let (mut runtime, mut rx) = test_runtime();
+        runtime.edit_session = Some(edit);
+        runtime.edit_recheck_pending = true;
+        maybe_resume_drain(&mut app, &mut runtime);
+        assert!(!runtime.edit_recheck_pending);
+        assert!(runtime.edit_check_remote);
+        assert!(matches!(runtime.in_flight, Some(InFlight::List { .. })));
+        assert!(app.queue.pending.is_empty());
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("list done")
+            .expect("message");
+        assert!(matches!(msg, IoMessage::ListDone { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parked_scan_stays_unchecked_when_another_transfer_is_queued() {
+        use dd_ftp_core::{EntryKind, FileEntry};
+
+        let mut app = AppState {
+            connected: true,
+            remote_cwd: "/pub".into(),
+            worker_cancel_requested: true,
+            ..Default::default()
+        };
+        let (mut runtime, _rx) = test_runtime();
+        runtime
+            .pending_scan
+            .push_back(pending_upload("/tmp/notes.txt", "/pub/notes.txt"));
+        runtime
+            .pending_scan
+            .push_back(pending_upload("/tmp/notes-copy.txt", "/pub/notes.txt"));
+        park_pending_scan(&mut app, &mut runtime);
+        assert_eq!(runtime.pending_scan.len(), 2);
+        assert!(app.queue.pending.is_empty());
+
+        app.worker_cancel_requested = false;
+        let mut other = pending_upload("/tmp/other.txt", "/pub/other.txt");
+        other.checked = true;
+        enqueue_pending_file(&mut app, other);
+        handle_drain_list_result(
+            &mut app,
+            &mut runtime,
+            Ok(vec![
+                FileEntry {
+                    name: "notes.txt".into(),
+                    path: "/pub/notes.txt".into(),
+                    kind: EntryKind::File,
+                    size: 4,
+                    modified: None,
+                    permissions: None,
+                },
+                FileEntry {
+                    name: "report.txt".into(),
+                    path: "/pub/report.txt".into(),
+                    kind: EntryKind::File,
+                    size: 4,
+                    modified: None,
+                    permissions: None,
+                },
+            ]),
+        );
+        assert_eq!(app.queue.pending.len(), 1);
+        assert_eq!(app.queue.pending[0].remote_path, "/pub/other.txt");
+        assert_eq!(runtime.pending_scan.len(), 2);
+        assert!(matches!(
+            app.prompt_kind,
+            Some(PromptKind::Choice(dd_ftp_app::ChoicePromptKind::Overwrite))
+        ));
+        assert!(!apply_overwrite_rename(
+            &mut app,
+            &mut runtime,
+            "report.txt"
+        ));
+        assert!(!apply_overwrite_rename(&mut app, &mut runtime, "other.txt"));
+        assert_eq!(
+            runtime
+                .pending_scan
+                .front()
+                .map(|file| file.remote_path.as_str()),
+            Some("/pub/notes.txt")
+        );
+        assert_eq!(app.queue.pending.len(), 1);
+        assert!(apply_overwrite_rename(&mut app, &mut runtime, "fresh.txt"));
+        assert_eq!(
+            runtime
+                .pending_scan
+                .front()
+                .map(|file| file.remote_path.as_str()),
+            Some("/pub/fresh.txt")
+        );
+        assert_eq!(app.queue.pending.len(), 1);
+        assert!(!runtime.pending_scan.front().unwrap().checked);
+    }
+
+    #[test]
+    fn auto_rename_skips_a_queued_job_name() {
+        let mut app = AppState::default();
+        app.queue.enqueue(dd_ftp_core::TransferJob::new(
+            "/tmp/queued.txt",
+            "/pub/notes.txt",
+            TransferDirection::Upload,
+        ));
+        let (mut runtime, _rx) = test_runtime();
+        let mut file = pending_upload("/tmp/new.txt", "/pub/notes.txt");
+        apply_auto_rename(&app, &mut runtime, &mut file);
+        assert_eq!(remote_basename(&file.remote_path), "notes-1.txt");
     }
 }

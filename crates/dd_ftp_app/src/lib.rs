@@ -12,11 +12,11 @@ pub use create::{create_target_for_protocol, plan_new_file, CreateTarget, NewFil
 pub use dd_ftp_transfer::RetryPick;
 pub use reducer::reduce;
 pub use state::{
-    clamp_worker_concurrency, cmp_file_entries, is_dot_or_dotdot, is_public_key_name,
-    parse_octal_mode, random_header_copy, random_header_copy_from, AppState, ChoicePromptKind,
-    FocusPane, HostKeyView, OverwritePolicy, OverwritePrompt, PendingFile, PromptKind,
-    QuickConnectField, SelectPolicy, SettingsField, SortKey, TextPromptKind, SETTINGS_HELP,
-    SETTINGS_LAST, SETTINGS_SESSION, SETTINGS_THEMES, WORKER_MAX_CONCURRENCY_LIMIT,
+    clamp_worker_concurrency, cmp_file_entries, destination_name_taken, is_dot_or_dotdot,
+    is_public_key_name, parse_octal_mode, random_header_copy, random_header_copy_from, AppState,
+    ChoicePromptKind, FocusPane, HostKeyView, OverwritePolicy, OverwritePrompt, PendingFile,
+    PromptKind, QuickConnectField, SelectPolicy, SettingsField, SortKey, TextPromptKind, WalkRoot,
+    SETTINGS_HELP, SETTINGS_LAST, SETTINGS_SESSION, SETTINGS_THEMES, WORKER_MAX_CONCURRENCY_LIMIT,
 };
 pub use text_field::TextField;
 pub use toast::{Toast, ToastLevel};

@@ -1170,6 +1170,24 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
                             )]),
                         ],
                     ),
+                    ChoicePromptKind::EditCheckFailed => (
+                        " Check failed ",
+                        vec![
+                            Line::from(vec![Span::styled(
+                                "The remote check failed, so nothing was uploaded.",
+                                Style::default().fg(t.warning),
+                            )]),
+                            Line::from(vec![Span::styled(
+                                format!("Edit kept at {target}"),
+                                Style::default().fg(t.modal_labels),
+                            )]),
+                            Line::from(""),
+                            Line::from(vec![Span::styled(
+                                "r retry check | s save as | k keep local | o upload anyway",
+                                Style::default().fg(t.warning),
+                            )]),
+                        ],
+                    ),
                     ChoicePromptKind::CreateCollision => (
                         " New file ",
                         vec![

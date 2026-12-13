@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 use dd_ftp_app::compare::{classify_compare_indexed, index_by_name};
 use dd_ftp_app::{
     OverwritePolicy, PendingFile, SettingsField, SortKey, TextField, WORKER_MAX_CONCURRENCY_LIMIT,
-    clamp_worker_concurrency, cmp_file_entries, is_dot_or_dotdot, is_public_key_name,
-    parse_octal_mode,
+    WalkRoot, clamp_worker_concurrency, cmp_file_entries, destination_name_taken, is_dot_or_dotdot,
+    is_public_key_name, parse_octal_mode,
 };
 use dd_ftp_core::{
     COPIED_SOURCE_RETAINED, ConnectionInfo, EntryKind, FileEntry, Protocol, SourceDelete,
@@ -192,6 +192,7 @@ enum FilePrompt {
     EditLarge,
     EditBinary,
     EditConflict,
+    EditCheckFailed { path: String },
     EditSave { field: TextField },
 }
 
@@ -377,6 +378,8 @@ pub struct Shell {
     engine: xfer::Engine,
     queue: TransferQueue,
     pending_scan: VecDeque<PendingFile>,
+    walk_queue: VecDeque<WalkRoot>,
+    walk_list: bool,
     batch_policy: OverwritePolicy,
     listed_names: Vec<String>,
     stat_token: u64,
@@ -401,6 +404,7 @@ pub struct Shell {
     file_prompt: Option<FilePrompt>,
     edit: Option<EditSession>,
     edit_relist: bool,
+    edit_recheck_pending: bool,
     editor_rx: Option<Receiver<EditorDone>>,
     edit_cache: Option<PathBuf>,
     list_ok_status: Option<String>,
@@ -502,6 +506,8 @@ impl Shell {
             engine: xfer::Engine::spawn(backend),
             queue: TransferQueue::default(),
             pending_scan: VecDeque::new(),
+            walk_queue: VecDeque::new(),
+            walk_list: false,
             batch_policy: OverwritePolicy::Ask,
             listed_names: Vec::new(),
             stat_token: 0,
@@ -525,6 +531,7 @@ impl Shell {
             file_prompt: None,
             edit: None,
             edit_relist: false,
+            edit_recheck_pending: false,
             editor_rx: None,
             edit_cache: opts.edit_cache.clone(),
             list_ok_status: None,
@@ -1059,6 +1066,7 @@ impl Shell {
             | FilePrompt::EditLarge
             | FilePrompt::EditBinary
             | FilePrompt::EditConflict
+            | FilePrompt::EditCheckFailed { .. }
             | FilePrompt::CreateCollision { .. }
             | FilePrompt::CreateReplace { .. } => None,
         }
@@ -1370,6 +1378,7 @@ impl Shell {
         self.list_ok_status = None;
         self.prefer_remote = None;
         self.edit_relist = false;
+        self.edit_recheck_pending = false;
         self.edit = None;
         self.editor_rx = None;
         self.stop_transfers();
@@ -1472,6 +1481,7 @@ impl Shell {
                 self.remote_cwd = path;
                 self.finish_remote_list(entries, Reselect::Reset);
                 self.status = self.connected_status_line();
+                self.resume_edit_recheck();
             }
             SessionEvent::Listed {
                 generation,
@@ -1507,6 +1517,7 @@ impl Shell {
                 } else {
                     self.status = format!("Remote cwd: {}", self.remote_cwd);
                 }
+                self.resume_edit_recheck();
             }
             SessionEvent::Failed {
                 generation,
@@ -1535,13 +1546,9 @@ impl Shell {
                     self.edit_relist = false;
                     let detail = message
                         .strip_prefix("Remote list failed: ")
-                        .unwrap_or(message.as_str());
-                    let notice = format!("Could not recheck remote before upload: {detail}");
-                    self.status = notice.clone();
-                    self.push_toast(notice);
-                    if let Some(path) = self.edit.as_ref().map(|edit| edit.remote_path.clone()) {
-                        self.enqueue_edit_upload(path);
-                    }
+                        .unwrap_or(message.as_str())
+                        .to_string();
+                    self.note_edit_recheck_failed(&detail);
                 } else if commit
                     && list_path
                         .as_ref()
@@ -1552,9 +1559,11 @@ impl Shell {
                     let notice = format!("Couldn't open {path}. Still in {}.", self.remote_cwd);
                     self.status = notice.clone();
                     self.push_toast(notice);
+                    self.resume_edit_recheck();
                 } else {
                     self.status = message.clone();
                     self.push_toast(message);
+                    self.resume_edit_recheck();
                 }
             }
             SessionEvent::Operated { generation, error } => {
@@ -1570,6 +1579,7 @@ impl Shell {
                     if self.cleanup_waiting.take().is_some() {
                         self.status = COPIED_SOURCE_RETAINED.to_string();
                         self.push_toast(self.status.clone());
+                        self.resume_edit_recheck();
                         return;
                     }
                     if let Some(failure) = dd_ftp_core::parse_new_file_failure(&message) {
@@ -1587,10 +1597,12 @@ impl Shell {
                                 self.push_toast(notice);
                             }
                         }
+                        self.resume_edit_recheck();
                         return;
                     }
                     self.status = message.clone();
                     self.push_toast(message);
+                    self.resume_edit_recheck();
                     return;
                 }
                 if let Some(status) = self.fs_ok.take() {
@@ -1897,20 +1909,24 @@ impl Shell {
             self.reject("Not connected");
             return;
         };
-        self.stat_token = self.stat_token.wrapping_add(1);
-        self.awaiting_list = true;
-        self.listed_names = vec![local_root.display().to_string()];
-        self.pending_scan.push_front(PendingFile {
-            local_path: local_root.display().to_string(),
-            remote_path: remote_root.clone(),
-            direction: TransferDirection::Download,
-            size_bytes: None,
-            source_modified: None,
-            dest_modified: None,
+        self.walk_queue.push_front(WalkRoot {
+            remote_path: remote_root,
+            local_root: local_root.display().to_string(),
             delete_source,
         });
+        self.list_walk_front(info);
+    }
+
+    fn list_walk_front(&mut self, info: ConnectionInfo) {
+        let Some(root) = self.walk_queue.front() else {
+            return;
+        };
+        let remote = root.remote_path.clone();
+        self.stat_token = self.stat_token.wrapping_add(1);
+        self.awaiting_list = true;
+        self.walk_list = true;
         self.engine
-            .list_remote(self.generation, self.stat_token, info, remote_root);
+            .list_remote(self.generation, self.stat_token, info, remote);
         self.status = "busy: scanning folder".to_string();
     }
 
@@ -1971,6 +1987,12 @@ impl Shell {
             || self.rename_field.is_some()
             || self.awaiting_list
         {
+            return;
+        }
+        if !self.walk_queue.is_empty()
+            && let Some(info) = self.active_connection.clone()
+        {
+            self.list_walk_front(info);
             return;
         }
         while let Some(file) = self.pending_scan.front().cloned() {
@@ -2050,7 +2072,7 @@ impl Shell {
         match xfer::resolve_conflict(stat.exists, newer, self.batch_policy) {
             DrainStep::Enqueue => {
                 self.pending_scan.pop_front();
-                self.enqueue_file(file);
+                self.enqueue_resolved(file);
                 true
             }
             DrainStep::Skip => {
@@ -2066,7 +2088,7 @@ impl Shell {
             DrainStep::RenameAuto => {
                 self.pending_scan.pop_front();
                 self.auto_rename(&mut file);
-                self.enqueue_file(file);
+                self.enqueue_resolved(file);
                 true
             }
         }
@@ -2077,7 +2099,8 @@ impl Shell {
             TransferDirection::Upload => xfer::base_name(&file.remote_path),
             TransferDirection::Download => xfer::base_name(&file.local_path),
         };
-        let names = self.listed_names.clone();
+        let mut names = self.listed_names.clone();
+        names.extend(self.queued_basenames(file.direction, false));
         let renamed =
             xfer::uniquify_filename(current, |name| names.iter().any(|taken| taken == name));
         match file.direction {
@@ -2090,7 +2113,57 @@ impl Shell {
         }
     }
 
+    fn queued_basenames(&self, direction: TransferDirection, skip_front: bool) -> Vec<String> {
+        let mut names = Vec::new();
+        for (index, file) in self.pending_scan.iter().enumerate() {
+            if (skip_front && index == 0) || file.direction != direction {
+                continue;
+            }
+            let path = match direction {
+                TransferDirection::Upload => file.remote_path.as_str(),
+                TransferDirection::Download => file.local_path.as_str(),
+            };
+            names.push(xfer::base_name(path).to_string());
+        }
+        for job in self.queue.pending.iter().chain(self.queue.active.iter()) {
+            if job.direction != direction {
+                continue;
+            }
+            let path = match direction {
+                TransferDirection::Upload => job.remote_path.as_str(),
+                TransferDirection::Download => job.local_path.as_str(),
+            };
+            names.push(xfer::base_name(path).to_string());
+        }
+        names
+    }
+
+    fn name_in_use(&self, name: &str, direction: TransferDirection) -> bool {
+        let mut live = self.listed_names.clone();
+        if direction == TransferDirection::Download
+            && let Some(file) = self.pending_scan.front()
+        {
+            let parent = Path::new(&file.local_path)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.local_cwd.clone());
+            if parent.join(name).exists() {
+                live.push(name.to_string());
+            }
+        }
+        let queued = self.queued_basenames(direction, true);
+        destination_name_taken(name, &live, &queued)
+    }
+
+    fn enqueue_resolved(&mut self, mut file: PendingFile) {
+        file.checked = true;
+        self.enqueue_file(file);
+    }
+
     fn enqueue_file(&mut self, file: PendingFile) {
+        if !file.checked {
+            return;
+        }
         let mut job = TransferJob::new(file.local_path, file.remote_path, file.direction);
         job.size_bytes = file.size_bytes;
         job.delete_source = file.delete_source;
@@ -2102,7 +2175,11 @@ impl Shell {
     }
 
     fn finish_batch_if_idle(&mut self) {
-        if self.pending_scan.is_empty() && self.overwrite.is_none() && !self.awaiting_list {
+        if self.pending_scan.is_empty()
+            && self.walk_queue.is_empty()
+            && self.overwrite.is_none()
+            && !self.awaiting_list
+        {
             self.batch_policy = self.session_overwrite;
         }
     }
@@ -2154,13 +2231,13 @@ impl Shell {
         };
         self.overwrite = None;
         match step {
-            DrainStep::Enqueue => self.enqueue_file(file),
+            DrainStep::Enqueue => self.enqueue_resolved(file),
             DrainStep::Skip => {
                 self.status = format!("Skipped {}", xfer::base_name(&file.remote_path));
             }
             DrainStep::RenameAuto => {
                 self.auto_rename(&mut file);
-                self.enqueue_file(file);
+                self.enqueue_resolved(file);
             }
             DrainStep::Prompt => {
                 self.pending_scan.push_front(file);
@@ -2195,15 +2272,20 @@ impl Shell {
                     .as_ref()
                     .map(|field| field.value.trim().to_string())
                     .unwrap_or_default();
-                self.rename_field = None;
                 if session::join_remote("/", &name).is_err() {
                     self.status = "path escapes directory".to_string();
-                    if let Some(file) = self.pending_scan.front().cloned() {
-                        self.overwrite = Some(file);
-                    }
                     return;
                 }
-                if let Some(mut file) = self.pending_scan.pop_front() {
+                let Some(direction) = self.pending_scan.front().map(|file| file.direction) else {
+                    self.rename_field = None;
+                    return;
+                };
+                if self.name_in_use(&name, direction) {
+                    self.status = format!("{name} is already in use. Choose another name.");
+                    return;
+                }
+                self.rename_field = None;
+                if let Some(file) = self.pending_scan.front_mut() {
                     match file.direction {
                         TransferDirection::Upload => {
                             file.remote_path = xfer::replace_base(&file.remote_path, &name);
@@ -2212,13 +2294,12 @@ impl Shell {
                             file.local_path = xfer::replace_base(&file.local_path, &name);
                         }
                     }
-                    self.enqueue_file(file);
                 }
                 self.drain_scan();
             }
             "backspace" => {
                 if let Some(field) = self.rename_field.as_mut() {
-                    field.delete();
+                    field.backspace();
                 }
             }
             _ => {
@@ -2300,6 +2381,7 @@ impl Shell {
                     self.push_toast(self.status.clone());
                     self.reload_local(Reselect::KeepName);
                     self.sync_transfer_flag();
+                    self.resume_edit_recheck();
                     return;
                 }
                 if cancelled || self.cancel_all {
@@ -2349,6 +2431,7 @@ impl Shell {
                         }
                     }
                 }
+                self.resume_edit_recheck();
                 self.pump_workers();
             }
             XferEvent::Listed {
@@ -2362,23 +2445,37 @@ impl Shell {
                 }
                 self.awaiting_list = false;
                 if let Some(err) = error {
-                    self.pending_scan.pop_front();
+                    let walking = self.walk_list;
+                    self.walk_list = false;
+                    if walking {
+                        self.walk_queue.pop_front();
+                    } else {
+                        self.pending_scan.pop_front();
+                    }
                     let message = session::redact(
                         &format!("Remote list failed: {err}"),
                         self.password_secret(),
                     );
                     self.status = message.clone();
                     self.push_toast(message);
+                    if walking
+                        && self.walk_queue.front().is_some()
+                        && let Some(info) = self.active_connection.clone()
+                    {
+                        self.list_walk_front(info);
+                        return;
+                    }
                     self.drain_scan();
+                    return;
+                }
+                if self.walk_list {
+                    self.walk_list = false;
+                    self.fold_live_listing(entries);
                     return;
                 }
                 let Some(file) = self.pending_scan.front() else {
                     return;
                 };
-                if file.direction == TransferDirection::Download && file.size_bytes.is_none() {
-                    self.fold_live_listing(entries);
-                    return;
-                }
                 let name = xfer::base_name(&file.remote_path).to_string();
                 let found = entries.iter().find(|entry| entry.name == name);
                 let stat = xfer::DestStat {
@@ -2394,11 +2491,12 @@ impl Shell {
     }
 
     fn fold_live_listing(&mut self, entries: Vec<FileEntry>) {
-        let Some(marker) = self.pending_scan.pop_front() else {
+        let Some(root) = self.walk_queue.pop_front() else {
+            self.drain_scan();
             return;
         };
-        let local_root = PathBuf::from(&marker.local_path);
-        let remote_root = marker.remote_path.clone();
+        let local_root = PathBuf::from(&root.local_root);
+        let remote_root = root.remote_path.clone();
         for entry in entries {
             if is_dot_or_dotdot(&entry.name) {
                 continue;
@@ -2412,14 +2510,10 @@ impl Shell {
                 continue;
             };
             if entry.is_dir() {
-                self.pending_scan.push_back(PendingFile {
-                    local_path: local_path.display().to_string(),
+                self.walk_queue.push_back(WalkRoot {
                     remote_path,
-                    direction: TransferDirection::Download,
-                    size_bytes: None,
-                    source_modified: None,
-                    dest_modified: None,
-                    delete_source: marker.delete_source,
+                    local_root: local_path.display().to_string(),
+                    delete_source: root.delete_source,
                 });
             } else {
                 self.pending_scan.push_back(PendingFile {
@@ -2429,23 +2523,15 @@ impl Shell {
                     size_bytes: Some(entry.size),
                     source_modified: entry.modified,
                     dest_modified: None,
-                    delete_source: marker.delete_source,
+                    delete_source: root.delete_source,
+                    checked: false,
                 });
             }
         }
-        if let Some(next) = self
-            .pending_scan
-            .iter()
-            .find(|file| file.direction == TransferDirection::Download && file.size_bytes.is_none())
-            .cloned()
+        if self.walk_queue.front().is_some()
+            && let Some(info) = self.active_connection.clone()
         {
-            self.begin_live_walk(
-                next.remote_path.clone(),
-                PathBuf::from(&next.local_path),
-                next.delete_source,
-            );
-            self.pending_scan
-                .retain(|file| file.remote_path != next.remote_path || file.size_bytes.is_some());
+            self.list_walk_front(info);
             return;
         }
         self.drain_scan();
@@ -2621,18 +2707,20 @@ impl Shell {
         for flag in self.cancels.values() {
             flag.store(true, Ordering::Relaxed);
         }
-        while let Some(file) = self.pending_scan.pop_front() {
-            self.enqueue_file(file);
-        }
+        self.walk_list = false;
         self.overwrite = None;
         self.rename_field = None;
         self.awaiting_list = false;
+        self.stat_token = self.stat_token.wrapping_add(1);
         self.status = "Cancel requested for active transfers".to_string();
         self.sync_transfer_flag();
     }
 
     fn stop_transfers(&mut self) {
         self.cancel_transfers();
+        self.pending_scan.clear();
+        self.walk_queue.clear();
+        self.walk_list = false;
         self.queue.clear_pending();
         for job in std::mem::take(&mut self.queue.active) {
             self.queue.mark_cancelled(job);
@@ -4641,6 +4729,32 @@ impl Shell {
                 }
                 _ => self.file_prompt = Some(FilePrompt::EditConflict),
             },
+            FilePrompt::EditCheckFailed { path } => match key {
+                "o" => {
+                    if let Some(remote) = self.edit.as_ref().map(|edit| edit.remote_path.clone()) {
+                        self.enqueue_edit_upload(remote);
+                    }
+                }
+                "r" => self.start_edit_recheck(),
+                "s" => {
+                    let name = self
+                        .edit
+                        .as_ref()
+                        .map(|edit| {
+                            edit.remote_path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(edit.remote_path.as_str())
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    self.file_prompt = Some(FilePrompt::EditSave {
+                        field: TextField::from_str(&name),
+                    });
+                }
+                "k" | "n" | "escape" => self.cancel_edit(true),
+                _ => self.file_prompt = Some(FilePrompt::EditCheckFailed { path }),
+            },
             FilePrompt::EditSave { mut field } => {
                 if key == "escape" {
                     self.cancel_edit(true);
@@ -5029,13 +5143,21 @@ impl Shell {
             return;
         };
         let local = edit.local_path.clone();
-        let remote = edit.remote_path.clone();
         let changed = files::fingerprint(&local) != edit.fingerprint;
         if !changed {
             self.reject("No edits to upload");
             self.cancel_edit(false);
             return;
         }
+        self.start_edit_recheck();
+    }
+
+    fn start_edit_recheck(&mut self) {
+        let Some(edit) = self.edit.as_ref() else {
+            return;
+        };
+        let local = edit.local_path.clone();
+        let remote = edit.remote_path.clone();
         if !self.connected {
             let message = format!("Disconnected; edit kept at {}", local.display());
             self.status = message.clone();
@@ -5043,12 +5165,14 @@ impl Shell {
             return;
         }
         if self.inflight.is_some() {
-            self.enqueue_edit_upload(remote);
+            self.edit_recheck_pending = true;
+            self.status = "Waiting to recheck the remote file".to_string();
             return;
         }
         let parent = session::parent_remote(&remote);
         self.list_ok_status = None;
         self.edit_relist = true;
+        self.edit_recheck_pending = false;
         self.commit_remote_cwd = false;
         self.remote_reselect = Reselect::KeepName;
         self.busy_reason = Some("busy: listing remote".to_string());
@@ -5056,6 +5180,29 @@ impl Shell {
             path: parent.clone(),
         });
         self.session.list(self.generation, parent);
+    }
+
+    fn resume_edit_recheck(&mut self) {
+        if self.inflight.is_some() || !self.edit_recheck_pending || !self.connected {
+            return;
+        }
+        self.edit_recheck_pending = false;
+        self.start_edit_recheck();
+    }
+
+    fn note_edit_recheck_failed(&mut self, detail: &str) {
+        self.edit_recheck_pending = false;
+        let path = self
+            .edit
+            .as_ref()
+            .map(|edit| edit.local_path.display().to_string())
+            .unwrap_or_default();
+        self.file_prompt = Some(FilePrompt::EditCheckFailed { path: path.clone() });
+        let notice = format!(
+            "Could not recheck the remote file ({detail}). Edit kept at {path}. The check failed, so nothing was uploaded."
+        );
+        self.status = notice.clone();
+        self.push_toast(notice);
     }
 
     fn finish_edit_after_relist(&mut self, entries: &[FileEntry]) {
@@ -5106,6 +5253,7 @@ impl Shell {
     fn cancel_edit(&mut self, keep: bool) {
         self.editor_rx = None;
         self.edit_relist = false;
+        self.edit_recheck_pending = false;
         let Some(edit) = self.edit.take() else {
             return;
         };
@@ -5114,6 +5262,16 @@ impl Shell {
         } else {
             let _ = std::fs::remove_file(&edit.local_path);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scan_len(&self) -> usize {
+        self.pending_scan.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_scan(&mut self, file: PendingFile) {
+        self.pending_scan.push_back(file);
     }
 
     #[cfg(test)]
@@ -5203,6 +5361,7 @@ impl Shell {
             | FilePrompt::EditLarge
             | FilePrompt::EditBinary
             | FilePrompt::EditConflict
+            | FilePrompt::EditCheckFailed { .. }
             | FilePrompt::CreateCollision { .. }
             | FilePrompt::CreateReplace { .. } => None,
         }
@@ -5236,6 +5395,7 @@ impl Shell {
             }
             FilePrompt::EditBinary => "edit-binary".to_string(),
             FilePrompt::EditConflict => "edit-conflict".to_string(),
+            FilePrompt::EditCheckFailed { path } => format!("edit-check-failed:{path}"),
             FilePrompt::EditSave { field } => format!("edit-save:{}", field.value),
             FilePrompt::CreateCollision { name, .. } => format!("create-collision:{name}"),
             FilePrompt::CreateReplace { name, .. } => format!("create-replace:{name}"),
@@ -5280,6 +5440,9 @@ impl Shell {
             FilePrompt::EditConflict => {
                 "The remote file changed while you were editing. o overwrite, s skip, r save as, Esc cancel.".to_string()
             }
+            FilePrompt::EditCheckFailed { path } => format!(
+                "The remote check failed, so nothing was uploaded. Edit kept at {path}. r retry check, s save as, k keep local, o upload anyway."
+            ),
             FilePrompt::EditSave { field } => format!(
                 "Save edit as {}. Enter uploads it. Esc keeps the local copy.",
                 field.value

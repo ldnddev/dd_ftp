@@ -235,6 +235,47 @@ pub(crate) fn handle_key(
             }
             return Ok(LoopControl::Continue);
         }
+        if kind == ChoicePromptKind::EditCheckFailed {
+            match key.code {
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    reduce(app, Action::ConfirmPrompt);
+                    if let Some(edit) = runtime.edit_session.clone() {
+                        crate::session::enqueue_edit_upload(app, runtime, edit.remote_path);
+                    }
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    reduce(app, Action::CancelPrompt);
+                    crate::session::start_edit_recheck(app, runtime);
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    reduce(app, Action::CancelPrompt);
+                    app.show_prompt = true;
+                    app.prompt_kind = Some(PromptKind::Text(TextPromptKind::EditSaveAs));
+                    let name = runtime
+                        .edit_session
+                        .as_ref()
+                        .map(|edit| {
+                            edit.remote_path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&edit.remote_path)
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    app.prompt_value = dd_ftp_app::TextField::from_str(&name);
+                }
+                KeyCode::Char('k')
+                | KeyCode::Char('K')
+                | KeyCode::Char('n')
+                | KeyCode::Char('N')
+                | KeyCode::Esc => {
+                    reduce(app, Action::CancelPrompt);
+                    crate::session::cancel_edit(app, runtime, true);
+                }
+                _ => {}
+            }
+            return Ok(LoopControl::Continue);
+        }
         if kind == ChoicePromptKind::Overwrite {
             match key.code {
                 KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -362,6 +403,7 @@ pub(crate) fn handle_key(
                     reduce(app, Action::ConfirmPrompt);
                 }
                 ChoicePromptKind::Overwrite | ChoicePromptKind::EditConflict => {}
+                ChoicePromptKind::EditCheckFailed => {}
                 ChoicePromptKind::CreateCollision | ChoicePromptKind::CreateReplace => {}
                 ChoicePromptKind::ConfirmEditLarge => {
                     reduce(app, Action::ConfirmPrompt);

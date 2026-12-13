@@ -479,7 +479,9 @@ mod worker_gate_tests {
             worker_cancel_requested: true,
             ..Default::default()
         };
-        crate::session::enqueue_pending_file(&mut app, pending_upload("/tmp/a.txt", "/pub/a.txt"));
+        let mut file = pending_upload("/tmp/a.txt", "/pub/a.txt");
+        file.checked = true;
+        crate::session::enqueue_pending_file(&mut app, file);
         assert!(
             app.worker_cancel_requested,
             "drain enqueue must not resume spawn"
@@ -523,10 +525,10 @@ mod worker_gate_tests {
             .push_back(pending_upload("/tmp/b.txt", "/pub/b.txt"));
         runtime.mkdir_queue.push_back("/pub/a".into());
         crate::session::park_pending_scan(&mut app, &mut runtime);
-        assert!(runtime.pending_scan.is_empty());
+        assert_eq!(runtime.pending_scan.len(), 2);
         assert!(runtime.mkdir_queue.is_empty());
-        assert!(!crate::session::drain_busy(&runtime));
-        assert_eq!(app.queue.pending.len(), 2);
+        assert!(crate::session::drain_busy(&runtime));
+        assert!(app.queue.pending.is_empty());
         assert!(app.worker_cancel_requested);
         assert!(
             !should_spawn(

@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use dd_ftp_core::{ConnectionInfo, Protocol};
+use dd_ftp_app::PendingFile;
+use dd_ftp_core::{ConnectionInfo, Protocol, TransferDirection};
 use gpui::{AppContext, TestAppContext};
 use ldnddev_theme::OmarchyPaths;
 
@@ -2082,4 +2083,161 @@ fn help_flag_text_names_the_window() {
     assert!(help.contains("Shift+click marks a range"));
     assert!(help.contains("Double-click the current segment for the parent"));
     assert!(help.contains("Wheel       Scroll lists, the queue, and Help"));
+}
+
+#[gpui::test]
+fn failed_edit_recheck_does_not_upload_until_confirmed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = trusted_tree();
+    tree.lock().unwrap().put_bytes("/notes.txt", b"hello");
+    let shell = mount(cx, edit_options(dir.path(), std::sync::Arc::clone(&tree)));
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        tree.lock().unwrap().fail_list.insert("/".into());
+        focus_first_remote_file(shell, cx);
+        shell.set_test_editor(crate::files::TestEditor::Write(b"hello!".to_vec()));
+        shell.handle_key("shift-e", cx);
+        let text = until(shell, "edit-check-failed:");
+        assert!(text.contains("edit-check-failed:"), "{text}");
+        assert!(text.contains("check failed"), "{text}");
+        assert!(text.contains("queue:pending=0"), "{text}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/notes.txt"),
+            Some(b"hello".as_slice()),
+            "{text}"
+        );
+        shell.handle_key("o", cx);
+        let text = until(shell, "upload complete");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/notes.txt"),
+            Some(b"hello!".as_slice()),
+            "{text}"
+        );
+        assert!(!text.contains("s3cret-value"), "{text}");
+        assert!(!text.contains("password"), "{text}");
+    });
+}
+
+#[gpui::test]
+fn cancel_leaves_an_unchecked_scan_out_of_the_queue(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("other.txt"), b"other-bytes").unwrap();
+    std::fs::write(dir.path().join("payload.txt"), b"local-bytes").unwrap();
+    let tree = trusted_tree();
+    tree.lock()
+        .unwrap()
+        .put_bytes("/payload.txt", b"remote-bytes");
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        let mut conflict = PendingFile::new(
+            dir.path().join("payload.txt").to_string_lossy().to_string(),
+            "/payload.txt",
+            TransferDirection::Upload,
+        );
+        conflict.size_bytes = Some(11);
+        shell.push_scan(conflict.clone());
+        shell.push_scan(conflict);
+        assert_eq!(shell.scan_len(), 2);
+        shell.handle_key("ctrl-c", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("queue:pending=0"), "{text}");
+        assert_eq!(shell.scan_len(), 2, "{text}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/payload.txt"),
+            Some(b"remote-bytes".as_slice()),
+            "{text}"
+        );
+        focus_local_name(shell, cx, "other.txt");
+        shell.handle_key("u", cx);
+        let text = until(shell, "overwrite:payload.txt");
+        assert!(text.contains("queue:pending=0"), "{text}");
+        assert!(shell.scan_len() >= 1, "{text}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/payload.txt"),
+            Some(b"remote-bytes".as_slice()),
+            "{text}"
+        );
+        assert_eq!(tree.lock().unwrap().bytes("/other.txt"), None, "{text}");
+        assert!(!text.contains("password"), "{text}");
+    });
+}
+
+#[gpui::test]
+fn rename_refuses_a_name_that_is_already_listed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("report.txt"), b"local-report").unwrap();
+    let tree = trusted_tree();
+    tree.lock().unwrap().put_bytes("/notes.txt", b"keep-notes");
+    tree.lock()
+        .unwrap()
+        .put_bytes("/report.txt", b"keep-report");
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        focus_local_name(shell, cx, "report.txt");
+        shell.handle_key("u", cx);
+        let text = until(shell, "overwrite:report.txt");
+        assert!(text.contains("overwrite:report.txt"), "{text}");
+        shell.handle_key("r", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("rename:report.txt"), "{text}");
+        backspaces(shell, cx, "report.txt".len());
+        type_text(shell, cx, "notes.txt");
+        shell.handle_key("enter", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("rename:notes.txt"), "{text}");
+        assert!(text.contains("already in use"), "{text}");
+        assert!(text.contains("queue:pending=0"), "{text}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/notes.txt"),
+            Some(b"keep-notes".as_slice()),
+            "{text}"
+        );
+        assert_eq!(
+            tree.lock().unwrap().bytes("/report.txt"),
+            Some(b"keep-report".as_slice()),
+            "{text}"
+        );
+        backspaces(shell, cx, "notes.txt".len());
+        type_text(shell, cx, "fresh.txt");
+        shell.handle_key("enter", cx);
+        let text = until(shell, "upload complete");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/fresh.txt"),
+            Some(b"local-report".as_slice()),
+            "{text}"
+        );
+        assert_eq!(
+            tree.lock().unwrap().bytes("/notes.txt"),
+            Some(b"keep-notes".as_slice()),
+            "{text}"
+        );
+        assert_eq!(
+            tree.lock().unwrap().bytes("/report.txt"),
+            Some(b"keep-report".as_slice()),
+            "{text}"
+        );
+        assert!(!text.contains("password"), "{text}");
+    });
+}
+
+fn focus_local_name(shell: &mut Shell, cx: &mut gpui::Context<Shell>, name: &str) {
+    shell.handle_key("1", cx);
+    shell.handle_key("home", cx);
+    for _ in 0..30 {
+        let text = shell.visible_text();
+        if text
+            .lines()
+            .any(|line| line.starts_with('>') && line.contains(name))
+        {
+            return;
+        }
+        shell.handle_key("down", cx);
+    }
+    panic!("no local row {name}\n{}", shell.visible_text());
 }

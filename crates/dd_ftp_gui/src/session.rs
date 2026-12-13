@@ -2,7 +2,7 @@
 //! `UnifiedFtpSession` on a worker thread. Tests use [`Backend::Fake`] and the
 //! same commands.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -39,6 +39,8 @@ pub struct FakeTree {
     pub fail_download_write: bool,
     /// Download writes one byte less than the server length, then refuses to commit.
     pub short_download: bool,
+    /// The next list of each path fails once, then that path is removed.
+    pub fail_list: HashSet<String>,
 }
 
 impl FakeTree {
@@ -57,6 +59,7 @@ impl FakeTree {
             stop_download_after: None,
             fail_download_write: false,
             short_download: false,
+            fail_list: HashSet::new(),
         }
     }
 
@@ -381,15 +384,22 @@ struct FakeState {
 
 impl FakeState {
     fn list(&mut self, path: &str) -> Result<Vec<FileEntry>> {
-        let (mut rows, extra) = {
-            let tree = self.tree.lock().unwrap_or_else(|err| err.into_inner());
-            let rows = tree
-                .dirs
-                .get(path)
-                .cloned()
-                .with_context(|| format!("failed reading remote path: {path}"))?;
-            (rows, tree.extra_on_refresh.clone())
+        let (mut rows, extra, denied) = {
+            let mut tree = self.tree.lock().unwrap_or_else(|err| err.into_inner());
+            if tree.fail_list.remove(path) {
+                (Vec::new(), None, true)
+            } else {
+                let rows = tree
+                    .dirs
+                    .get(path)
+                    .cloned()
+                    .with_context(|| format!("failed reading remote path: {path}"))?;
+                (rows, tree.extra_on_refresh.clone(), false)
+            }
         };
+        if denied {
+            anyhow::bail!("permission denied");
+        }
         let count = self.lists.entry(path.to_string()).or_insert(0);
         *count += 1;
         if *count == 2

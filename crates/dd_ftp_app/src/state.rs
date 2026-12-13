@@ -133,6 +133,8 @@ pub enum ChoicePromptKind {
     ConfirmEditLarge,
     ConfirmEditBinary,
     EditConflict,
+    /// The remote recheck failed. Nothing is uploaded until the user chooses.
+    EditCheckFailed,
     /// New File found an existing name. Choose another name, replace, or cancel.
     CreateCollision,
     /// Confirmed replace of a New File collision. Overwrite or cancel.
@@ -300,6 +302,21 @@ pub struct PendingFile {
     pub source_modified: Option<DateTime<Utc>>,
     pub dest_modified: Option<DateTime<Utc>>,
     pub delete_source: bool,
+    /// True only after a conflict check. An unchecked file must not become a job.
+    pub checked: bool,
+}
+
+/// A directory to walk. Never passed to enqueue as a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalkRoot {
+    pub remote_path: String,
+    pub local_root: String,
+    pub delete_source: bool,
+}
+
+/// A destination name is taken when the live listing or another queued path already uses it.
+pub fn destination_name_taken(name: &str, live: &[String], queued: &[String]) -> bool {
+    live.iter().any(|item| item == name) || queued.iter().any(|item| item == name)
 }
 
 impl PendingFile {
@@ -316,6 +333,7 @@ impl PendingFile {
             source_modified: None,
             dest_modified: None,
             delete_source: false,
+            checked: false,
         }
     }
 
@@ -335,6 +353,7 @@ impl PendingFile {
             source_modified: None,
             dest_modified: None,
             delete_source: job.delete_source,
+            checked: false,
         }
     }
 }
@@ -1119,5 +1138,16 @@ mod visible_tests {
             OverwritePolicy::Ask.settings_prev(),
             OverwritePolicy::OverwriteAll
         );
+    }
+
+    #[test]
+    fn a_renamed_destination_is_taken_when_live_or_queued() {
+        let live = vec!["report.txt".to_string()];
+        let queued = vec!["notes.txt".to_string()];
+        assert!(destination_name_taken("report.txt", &live, &queued));
+        assert!(destination_name_taken("notes.txt", &live, &queued));
+        assert!(!destination_name_taken("fresh.txt", &live, &queued));
+        let file = PendingFile::new("/tmp/a", "/pub/a", dd_ftp_core::TransferDirection::Upload);
+        assert!(!file.checked);
     }
 }

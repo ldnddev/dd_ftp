@@ -5,7 +5,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use dd_ftp_app::{reduce, Action, AppState, SelectPolicy};
-use dd_ftp_core::{ConnectionInfo, Protocol, RemoteSession, TransferDirection};
+use dd_ftp_core::{retry_status, ConnectionInfo, Protocol, RemoteSession, TransferDirection};
 use dd_ftp_ftp::UnifiedFtpSession;
 use dd_ftp_protocols::SftpSession;
 use dd_ftp_storage::SecretStore;
@@ -106,6 +106,12 @@ pub(crate) fn spawn_pending_workers(
     runtime: &mut Runtime,
     tx: &mpsc::UnboundedSender<WorkerMessage>,
 ) {
+    if app.connected {
+        let refused = app.queue.refuse_other_sites(app.active_connection.as_ref());
+        if !refused.is_empty() && app.queue.pending.is_empty() {
+            reduce(app, Action::SetStatus(retry_status(0, &refused)));
+        }
+    }
     while should_spawn(
         app.connected,
         app.worker_cancel_requested,
@@ -576,6 +582,45 @@ mod worker_gate_tests {
             1,
             "cap rejects extra session"
         );
+    }
+
+    #[test]
+    fn spawn_refuses_a_pending_job_for_another_site() {
+        let prod = ConnectionInfo {
+            name: "prod".into(),
+            host: "a.example".into(),
+            port: 22,
+            protocol: Protocol::Sftp,
+            username: "ada".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        };
+        let backup = ConnectionInfo {
+            name: "backup".into(),
+            host: "b.example".into(),
+            ..prod.clone()
+        };
+        let mut app = AppState {
+            connected: true,
+            active_connection: Some(backup),
+            ..Default::default()
+        };
+        let mut job = TransferJob::new("/tmp/move.txt", "/pub/move.txt", TransferDirection::Upload);
+        job.delete_source = true;
+        job.stamp_site(&prod);
+        app.queue.enqueue(job);
+        let (mut runtime, _rx) = test_runtime();
+        let (tx, _worker_rx) = mpsc::unbounded_channel();
+        spawn_pending_workers(&mut app, &mut runtime, &tx);
+        assert!(app.queue.pending.is_empty());
+        assert!(app.queue.active.is_empty());
+        assert_eq!(app.queue.failed.len(), 1);
+        assert_eq!(runtime.worker_active_count, 0);
+        assert!(app.status.contains("Reconnect to prod"));
+        assert!(app.status.contains("Nothing was transferred"));
+        assert!(!app.status.contains("s3cret-value"));
+        assert!(!format!("{:?}", app.queue.failed[0]).contains("s3cret-value"));
     }
 
     #[test]

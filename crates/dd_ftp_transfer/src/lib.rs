@@ -1,3 +1,3 @@
 pub mod queue;
 
-pub use queue::TransferQueue;
+pub use queue::{RetryPick, RetryPlan, TransferQueue};

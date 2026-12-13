@@ -9,6 +9,7 @@ pub mod toast;
 
 pub use actions::Action;
 pub use create::{create_target_for_protocol, plan_new_file, CreateTarget, NewFilePlan};
+pub use dd_ftp_transfer::RetryPick;
 pub use reducer::reduce;
 pub use state::{
     clamp_worker_concurrency, cmp_file_entries, is_dot_or_dotdot, is_public_key_name,

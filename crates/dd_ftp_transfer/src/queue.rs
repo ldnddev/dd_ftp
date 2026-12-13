@@ -2,8 +2,21 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use dd_ftp_core::{TransferJob, TransferStatus};
+use dd_ftp_core::{ConnectionInfo, JobSite, TransferJob, TransferStatus};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryPick {
+    Last,
+    One(Uuid),
+    All,
+}
+
+#[derive(Debug)]
+pub struct RetryPlan {
+    pub recheck: Vec<TransferJob>,
+    pub refused: Vec<JobSite>,
+}
 
 #[derive(Debug, Default)]
 pub struct TransferQueue {
@@ -154,12 +167,89 @@ impl TransferQueue {
         self.pending.clear();
         count
     }
+
+    /// Pending jobs for another site become failed. Matching jobs stay in order.
+    pub fn refuse_other_sites(&mut self, active: Option<&ConnectionInfo>) -> Vec<JobSite> {
+        let pending = std::mem::take(&mut self.pending);
+        let mut refused = Vec::new();
+        for mut job in pending {
+            if active.is_some_and(|info| job.site.same_site(info)) {
+                self.pending.push(job);
+            } else {
+                let site = job.site.clone();
+                job.status = TransferStatus::Failed;
+                job.last_error = Some(format!("Reconnect to {}", site.reconnect_label()));
+                job.updated_at = Utc::now();
+                refused.push(site);
+                self.failed.push(job);
+            }
+        }
+        refused
+    }
+
+    /// Take failed jobs. A different site stays failed. A match is returned for a recheck.
+    pub fn plan_retry(&mut self, pick: RetryPick, active: Option<&ConnectionInfo>) -> RetryPlan {
+        if let RetryPick::One(id) = pick {
+            let Some(index) = self.failed.iter().position(|job| job.id == id) else {
+                return RetryPlan {
+                    recheck: Vec::new(),
+                    refused: Vec::new(),
+                };
+            };
+            let mut job = self.failed.remove(index);
+            if active.is_some_and(|info| job.site.same_site(info)) {
+                job.retries = job.retries.saturating_add(1);
+                job.last_error = None;
+                job.status = TransferStatus::Pending;
+                job.updated_at = Utc::now();
+                return RetryPlan {
+                    recheck: vec![job],
+                    refused: Vec::new(),
+                };
+            }
+            let site = job.site.clone();
+            job.status = TransferStatus::Failed;
+            job.last_error = Some(format!("Reconnect to {}", site.reconnect_label()));
+            job.updated_at = Utc::now();
+            self.failed.insert(index, job);
+            return RetryPlan {
+                recheck: Vec::new(),
+                refused: vec![site],
+            };
+        }
+        let taken = match pick {
+            RetryPick::Last => self.failed.pop().into_iter().collect(),
+            RetryPick::One(_) => Vec::new(),
+            RetryPick::All => std::mem::take(&mut self.failed),
+        };
+        let mut recheck = Vec::new();
+        let mut refused = Vec::new();
+        let mut put_back = Vec::new();
+        for mut job in taken {
+            if active.is_some_and(|info| job.site.same_site(info)) {
+                job.retries = job.retries.saturating_add(1);
+                job.last_error = None;
+                job.status = TransferStatus::Pending;
+                job.updated_at = Utc::now();
+                recheck.push(job);
+            } else {
+                let site = job.site.clone();
+                job.status = TransferStatus::Failed;
+                job.last_error = Some(format!("Reconnect to {}", site.reconnect_label()));
+                job.updated_at = Utc::now();
+                refused.push(site);
+                put_back.push(job);
+            }
+        }
+        self.failed.extend(put_back);
+        RetryPlan { recheck, refused }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dd_ftp_core::{TransferDirection, TransferJob, TransferStatus};
+    use dd_ftp_core::{ConnectionInfo, Protocol, TransferDirection, TransferJob, TransferStatus};
     use uuid::Uuid;
 
     fn job(name: &str) -> TransferJob {
@@ -336,5 +426,60 @@ mod tests {
         let (speed, eta) = q.speed_and_eta(started.id).expect("speed");
         assert!(speed > 0.0);
         assert!(eta.is_none(), "missing size must not produce an ETA");
+    }
+
+    fn site(name: &str, host: &str) -> ConnectionInfo {
+        ConnectionInfo {
+            name: name.into(),
+            host: host.into(),
+            port: 22,
+            protocol: Protocol::Sftp,
+            username: "ada".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        }
+    }
+
+    fn stamped(name: &str, info: &ConnectionInfo) -> TransferJob {
+        let mut job = job(name);
+        job.stamp_site(info);
+        job.delete_source = true;
+        job
+    }
+
+    #[test]
+    fn plan_retry_keeps_a_different_site_and_rechecks_the_match() {
+        let prod = site("prod", "a.example");
+        let backup = site("backup", "b.example");
+        let mut q = TransferQueue::default();
+        let keep = stamped("keep", &prod);
+        let other = stamped("other", &backup);
+        let keep_id = keep.id;
+        q.mark_failed(keep);
+        q.mark_failed(other);
+        let plan = q.plan_retry(RetryPick::All, Some(&prod));
+        assert_eq!(plan.recheck.len(), 1);
+        assert_eq!(plan.recheck[0].id, keep_id);
+        assert_eq!(plan.recheck[0].retries, 1);
+        assert!(plan.recheck[0].delete_source);
+        assert!(plan.recheck[0].site.same_site(&prod));
+        assert_eq!(plan.refused.len(), 1);
+        assert_eq!(plan.refused[0].reconnect_label(), "backup");
+        assert_eq!(q.failed.len(), 1);
+        assert_eq!(
+            q.failed[0].last_error.as_deref(),
+            Some("Reconnect to backup")
+        );
+        assert!(!format!("{:?}", q.failed[0]).contains("s3cret-value"));
+        assert!(q.pending.is_empty());
+
+        q.enqueue(stamped("run", &prod));
+        q.enqueue(stamped("stop", &backup));
+        let refused = q.refuse_other_sites(Some(&prod));
+        assert_eq!(refused.len(), 1);
+        assert_eq!(q.pending.len(), 1);
+        assert!(q.pending[0].site.same_site(&prod));
+        assert_eq!(q.failed.len(), 2);
     }
 }

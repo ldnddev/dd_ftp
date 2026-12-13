@@ -798,19 +798,22 @@ pub(crate) fn handle_key(
             cancel_highlighted_queue_job(app, runtime);
         }
         KeyCode::Char('R') => {
-            if app.focus == FocusPane::Queue {
-                if let Some(id) = app
+            let pick = if app.focus == FocusPane::Queue {
+                match app
                     .selected_queue_job()
-                    .and_then(|j| (j.status == TransferStatus::Failed).then_some(j.id))
+                    .filter(|job| job.status == TransferStatus::Failed)
+                    .map(|job| job.id)
                 {
-                    reduce(app, Action::RetryFailed(id));
-                    return Ok(LoopControl::Continue);
+                    Some(id) => dd_ftp_app::RetryPick::One(id),
+                    None => dd_ftp_app::RetryPick::Last,
                 }
-            }
-            reduce(app, Action::RetryLastFailed);
+            } else {
+                dd_ftp_app::RetryPick::Last
+            };
+            crate::session::retry_transfers(app, runtime, pick);
         }
         KeyCode::Char('A') if app.focus == FocusPane::Queue => {
-            reduce(app, Action::RetryAllFailed);
+            crate::session::retry_transfers(app, runtime, dd_ftp_app::RetryPick::All);
         }
         KeyCode::Char(' ') => {
             reduce(app, Action::ToggleMark);
@@ -2383,6 +2386,154 @@ mod new_file_tests {
         }
         crate::session::handle_io_message(&mut app, &mut runtime, msg);
         assert_eq!(std::fs::read(&keep).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod site_retry_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::session::{test_runtime, InFlight};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use dd_ftp_app::{ChoicePromptKind, FocusPane, PromptKind};
+    use dd_ftp_core::{
+        ConnectionInfo, EntryKind, FileEntry, Protocol, TransferDirection, TransferJob,
+    };
+
+    fn unique_temp(prefix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn site(name: &str, host: &str, port: u16, protocol: Protocol, user: &str) -> ConnectionInfo {
+        ConnectionInfo {
+            name: name.into(),
+            host: host.into(),
+            port,
+            protocol,
+            username: user.into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        }
+    }
+
+    fn press(app: &mut AppState, runtime: &mut crate::session::Runtime, code: KeyCode) {
+        super::handle_key(
+            app,
+            runtime,
+            KeyEvent::new(code, KeyModifiers::NONE),
+            &dd_ftp_ui::LayoutMap::default(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_stays_on_the_original_site_and_rechecks_before_write() {
+        let dir = unique_temp("dd_ftp_site_retry");
+        let source = dir.join("move.txt");
+        std::fs::write(&source, b"exact-bytes").unwrap();
+        let prod = site("prod", "a.example", 22, Protocol::Sftp, "ada");
+        let backup = site("backup", "b.example", 22, Protocol::Sftp, "bea");
+        let other = site("", "c.example", 21, Protocol::Ftp, "cy");
+
+        let mut move_job = TransferJob::new(
+            source.to_string_lossy().to_string(),
+            "/pub/move.txt",
+            TransferDirection::Upload,
+        );
+        move_job.delete_source = true;
+        move_job.stamp_site(&prod);
+        move_job.last_error = Some("move failed".into());
+
+        let mut other_job = TransferJob::new(
+            source.to_string_lossy().to_string(),
+            "/pub/other.txt",
+            TransferDirection::Upload,
+        );
+        other_job.delete_source = true;
+        other_job.stamp_site(&other);
+
+        let mut app = AppState {
+            connected: true,
+            focus: FocusPane::Queue,
+            active_connection: Some(backup),
+            ..Default::default()
+        };
+        app.queue.mark_failed(move_job);
+        app.queue.mark_failed(other_job);
+        let (mut runtime, mut rx) = test_runtime();
+
+        press(&mut app, &mut runtime, KeyCode::Char('R'));
+        assert!(app.queue.pending.is_empty());
+        assert!(app.queue.active.is_empty());
+        assert_eq!(app.queue.failed.len(), 2);
+        assert!(app.status.contains("Reconnect to prod"));
+        assert!(app.status.contains("Nothing was transferred"));
+        assert!(!app.status.contains("s3cret-value"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"exact-bytes");
+        assert!(runtime.in_flight.is_none());
+
+        press(&mut app, &mut runtime, KeyCode::Char('A'));
+        assert!(app.queue.pending.is_empty());
+        assert_eq!(app.queue.failed.len(), 2);
+        assert!(app.status.contains("prod (1)"));
+        assert!(app.status.contains("cy@c.example:21 (1)"));
+        assert!(!app.status.contains("s3cret-value"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"exact-bytes");
+
+        app.active_connection = Some(prod);
+        app.selected_queue = 0;
+        press(&mut app, &mut runtime, KeyCode::Char('R'));
+        assert!(
+            app.queue.pending.is_empty(),
+            "write waits for the conflict check"
+        );
+        assert!(app.status.contains("Rechecking 1 before write"));
+        match &runtime.in_flight {
+            Some(InFlight::List { path, .. }) => assert_eq!(path, "/pub"),
+            _ => panic!("expected a destination listing before the write"),
+        }
+        assert_eq!(runtime.pending_scan.len(), 1);
+        assert!(runtime.pending_scan[0].delete_source);
+
+        crate::session::handle_drain_list_result(
+            &mut app,
+            &mut runtime,
+            Ok(vec![FileEntry {
+                name: "move.txt".into(),
+                path: "/pub/move.txt".into(),
+                kind: EntryKind::File,
+                size: 4,
+                modified: None,
+                permissions: None,
+            }]),
+        );
+        assert!(matches!(
+            app.prompt_kind,
+            Some(PromptKind::Choice(ChoicePromptKind::Overwrite))
+        ));
+        assert!(app.queue.pending.is_empty());
+        assert!(app.queue.active.is_empty());
+        assert_eq!(std::fs::read(&source).unwrap(), b"exact-bytes");
+        assert!(source.exists());
+        assert_eq!(app.queue.failed.len(), 1);
+        assert_eq!(
+            app.queue.failed[0].site.reconnect_label(),
+            "cy@c.example:21"
+        );
+
+        let _ = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

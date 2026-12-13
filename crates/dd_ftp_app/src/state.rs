@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use dd_ftp_core::{ConnectionInfo, FileEntry, TransferDirection};
+use dd_ftp_core::{ConnectionInfo, FileEntry, TransferDirection, TransferJob};
 use dd_ftp_transfer::TransferQueue;
 
 use crate::{TextField, Toast};
@@ -323,6 +323,18 @@ impl PendingFile {
         match (self.source_modified, self.dest_modified) {
             (Some(source), Some(dest)) => dest > source,
             _ => false,
+        }
+    }
+
+    pub fn from_job(job: &TransferJob) -> Self {
+        Self {
+            local_path: job.local_path.clone(),
+            remote_path: job.remote_path.clone(),
+            direction: job.direction,
+            size_bytes: job.size_bytes,
+            source_modified: None,
+            dest_modified: None,
+            delete_source: job.delete_source,
         }
     }
 }

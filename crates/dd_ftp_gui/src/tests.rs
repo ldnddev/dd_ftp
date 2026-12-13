@@ -1326,6 +1326,83 @@ fn new_file_keeps_bytes_that_appear_before_the_write(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn retry_on_another_site_does_not_transfer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("move.txt");
+    std::fs::write(&source, b"exact-bytes").unwrap();
+    let tree = trusted_tree();
+    tree.lock().unwrap().put_bytes("/move.txt", b"remote-bytes");
+    let shell = mount(cx, edit_options(dir.path(), std::sync::Arc::clone(&tree)));
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        let original = shell.active_for_test().expect("connected");
+        shell.stage_failed_upload(&source, "/move.txt", None);
+        let other = ConnectionInfo {
+            name: String::new(),
+            host: "c.example".into(),
+            port: 21,
+            protocol: Protocol::Ftp,
+            username: "cy".into(),
+            password: Some("do-not-leak".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        };
+        shell.stage_failed_upload(&source, "/other.txt", Some(&other));
+        shell.switch_site_for_test(ConnectionInfo {
+            name: "backup".into(),
+            host: "b.example".into(),
+            port: 22,
+            protocol: Protocol::Sftp,
+            username: "bea".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        });
+        shell.handle_key("3", cx);
+        shell.handle_key("shift-r", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("Reconnect to Desk"), "{text}");
+        assert!(text.contains("Nothing was transferred"), "{text}");
+        assert!(text.contains("queue:pending=0 active=0 failed=2"), "{text}");
+        assert!(!text.contains("do-not-leak"), "{text}");
+        assert!(!text.contains("s3cret-value"), "{text}");
+        assert_eq!(std::fs::read(&source).unwrap(), b"exact-bytes");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/move.txt"),
+            Some(&b"remote-bytes"[..])
+        );
+
+        shell.handle_key("shift-a", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("Desk (1)"), "{text}");
+        assert!(text.contains("cy@c.example:21 (1)"), "{text}");
+        assert!(text.contains("queue:pending=0 active=0 failed=2"), "{text}");
+        assert!(!text.contains("overwrite:"), "{text}");
+        assert_eq!(std::fs::read(&source).unwrap(), b"exact-bytes");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/move.txt"),
+            Some(&b"remote-bytes"[..])
+        );
+        assert!(tree.lock().unwrap().bytes("/other.txt").is_none());
+
+        shell.switch_site_for_test(original);
+        shell.handle_key("3", cx);
+        shell.handle_key("shift-r", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("overwrite:move.txt"), "{text}");
+        assert!(text.contains("queue:pending=0 active=0 failed=1"), "{text}");
+        assert!(!text.contains("do-not-leak"), "{text}");
+        assert!(!text.contains("s3cret-value"), "{text}");
+        assert_eq!(std::fs::read(&source).unwrap(), b"exact-bytes");
+        assert!(source.exists());
+        assert_eq!(
+            tree.lock().unwrap().bytes("/move.txt"),
+            Some(&b"remote-bytes"[..])
+        );
+    });
+}
+
+#[gpui::test]
 fn path_escape_rejects_a_remote_name(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let tree = trusted_tree();

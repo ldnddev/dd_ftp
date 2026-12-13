@@ -12,11 +12,12 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use dd_ftp_app::{
     is_dot_or_dotdot, reduce, Action, AppState, ChoicePromptKind, FocusPane, HostKeyView,
-    OverwritePolicy, OverwritePrompt, PendingFile, PromptKind, SelectPolicy, TextPromptKind, Toast,
+    OverwritePolicy, OverwritePrompt, PendingFile, PromptKind, RetryPick, SelectPolicy,
+    TextPromptKind, Toast,
 };
 use dd_ftp_core::{
-    parse_new_file_failure, ConnectionInfo, FileEntry, NewFileFailure, Protocol, RemoteSession,
-    TransferDirection, TransferJob,
+    parse_new_file_failure, retry_status, ConnectionInfo, FileEntry, NewFileFailure, Protocol,
+    RemoteSession, TransferDirection, TransferJob,
 };
 use dd_ftp_ftp::UnifiedFtpSession;
 use dd_ftp_protocols::SftpSession;
@@ -1263,6 +1264,9 @@ pub(crate) fn begin_edit_download(app: &mut AppState, runtime: &mut Runtime) {
     );
     job.size_bytes = edit.size_bytes;
     job.edit_after = true;
+    if let Some(info) = app.active_connection.as_ref() {
+        job.stamp_site(info);
+    }
     app.queue.pending.insert(0, job);
     reduce(
         app,
@@ -1320,6 +1324,9 @@ pub(crate) fn enqueue_edit_upload(app: &mut AppState, runtime: &mut Runtime, rem
         TransferDirection::Upload,
     );
     job.size_bytes = std::fs::metadata(&edit.local_path).ok().map(|m| m.len());
+    if let Some(info) = app.active_connection.as_ref() {
+        job.stamp_site(info);
+    }
     app.queue.pending.insert(0, job);
     reduce(app, Action::SetStatus("Uploading edit...".to_string()));
 }
@@ -1668,12 +1675,40 @@ pub(crate) fn enqueue_pending_file(app: &mut AppState, file: PendingFile) {
     let mut job = TransferJob::new(file.local_path, file.remote_path, file.direction);
     job.size_bytes = file.size_bytes;
     job.delete_source = file.delete_source;
+    if let Some(info) = app.active_connection.as_ref() {
+        job.stamp_site(info);
+    }
     // Drain enqueue must not clear worker_cancel_requested (QueueTransfer does).
     app.queue.enqueue(job);
     reduce(
         app,
         Action::SetStatus(format!("Queue: {} pending", app.queue.pending.len())),
     );
+}
+
+/// Retry stays on the job's site. A match goes through the conflict check before a write.
+pub(crate) fn retry_transfers(app: &mut AppState, runtime: &mut Runtime, pick: RetryPick) {
+    let active = app.active_connection.clone();
+    let plan = app.queue.plan_retry(pick, active.as_ref());
+    if plan.recheck.is_empty() {
+        reduce(app, Action::SetStatus(retry_status(0, &plan.refused)));
+        return;
+    }
+    reduce(
+        app,
+        Action::SetWorkerView {
+            active_count: runtime.worker_active_count,
+            running: runtime.worker_active_count > 0,
+            cancel_requested: false,
+        },
+    );
+    let n = plan.recheck.len();
+    let refused = plan.refused.clone();
+    for job in plan.recheck {
+        runtime.pending_scan.push_back(PendingFile::from_job(&job));
+    }
+    reduce(app, Action::SetStatus(retry_status(n, &refused)));
+    drain_scan_next(app, runtime);
 }
 
 /// Move leftover scan files onto parked `queue.pending` without clearing cancel.

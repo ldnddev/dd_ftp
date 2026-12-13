@@ -3,7 +3,8 @@ use crate::{
     ChoicePromptKind, FocusPane, PromptKind, QuickConnectField, SelectPolicy, SettingsField,
     TextField, TextPromptKind, Toast, WORKER_MAX_CONCURRENCY_LIMIT,
 };
-use dd_ftp_core::{FileEntry, Protocol};
+use dd_ftp_core::{retry_status, FileEntry, Protocol};
+use dd_ftp_transfer::{RetryPick, RetryPlan};
 
 /// Footer status stays for live progress. Results the user can miss there
 /// also become a toast. Focus changes and the startup theme line do not.
@@ -79,6 +80,43 @@ fn resolve_select(
             .and_then(|name| visible.iter().position(|e| e.name == name))
             .unwrap_or(current.min(last)),
     }
+}
+
+fn finish_retry(state: &mut AppState, plan: RetryPlan, keep_job: bool) {
+    if plan.recheck.is_empty() && plan.refused.is_empty() {
+        set_status(state, "No failed transfer to retry");
+        return;
+    }
+    if !plan.recheck.is_empty() {
+        state.worker_cancel_requested = false;
+    }
+    let keep = if keep_job {
+        plan.recheck.last().map(|job| job.id)
+    } else {
+        None
+    };
+    let n = plan.recheck.len();
+    let refused = plan.refused.clone();
+    for job in plan.recheck {
+        state.queue.enqueue(job);
+    }
+    if n == 0 {
+        set_status(state, retry_status(0, &refused));
+    } else if refused.is_empty() {
+        set_status(
+            state,
+            format!(
+                "Requeued {n} failed transfer(s). Pending: {}",
+                state.queue.pending.len()
+            ),
+        );
+    } else {
+        set_status(
+            state,
+            format!("Requeued {n}. {}.", dd_ftp_core::reconnect_offer(&refused)),
+        );
+    }
+    preserve_queue_selection(state, keep);
 }
 
 fn preserve_queue_selection(state: &mut AppState, keep: Option<uuid::Uuid>) {
@@ -462,51 +500,19 @@ pub fn reduce(state: &mut AppState, action: Action) {
             preserve_queue_selection(state, keep);
         }
         Action::RetryLastFailed => {
-            state.worker_cancel_requested = false;
-            if let Some(job) = state.queue.retry_last_failed() {
-                let id = job.id;
-                set_status(
-                    state,
-                    format!(
-                        "Requeued last failed transfer. Pending: {}",
-                        state.queue.pending.len()
-                    ),
-                );
-                preserve_queue_selection(state, Some(id));
-            } else {
-                set_status(state, "No failed transfer to retry");
-            }
+            let active = state.active_connection.clone();
+            let plan = state.queue.plan_retry(RetryPick::Last, active.as_ref());
+            finish_retry(state, plan, true);
         }
         Action::RetryFailed(id) => {
-            state.worker_cancel_requested = false;
-            if state.queue.retry_failed(id).is_some() {
-                set_status(
-                    state,
-                    format!(
-                        "Requeued failed transfer. Pending: {}",
-                        state.queue.pending.len()
-                    ),
-                );
-                preserve_queue_selection(state, Some(id));
-            } else {
-                set_status(state, "No failed transfer to retry");
-            }
+            let active = state.active_connection.clone();
+            let plan = state.queue.plan_retry(RetryPick::One(id), active.as_ref());
+            finish_retry(state, plan, true);
         }
         Action::RetryAllFailed => {
-            state.worker_cancel_requested = false;
-            let n = state.queue.retry_all_failed();
-            if n == 0 {
-                set_status(state, "No failed transfer to retry");
-            } else {
-                set_status(
-                    state,
-                    format!(
-                        "Requeued {n} failed transfer(s). Pending: {}",
-                        state.queue.pending.len()
-                    ),
-                );
-            }
-            preserve_queue_selection(state, None);
+            let active = state.active_connection.clone();
+            let plan = state.queue.plan_retry(RetryPick::All, active.as_ref());
+            finish_retry(state, plan, false);
         }
         Action::RemoveQueueJob(id) => {
             if state.queue.remove_pending(id).is_some() {
@@ -1485,7 +1491,20 @@ mod selection_tests {
 mod worker_flag_tests {
     use super::*;
     use crate::AppState;
-    use dd_ftp_core::{TransferDirection, TransferJob};
+    use dd_ftp_core::{ConnectionInfo, Protocol, TransferDirection, TransferJob};
+
+    fn site() -> ConnectionInfo {
+        ConnectionInfo {
+            name: "prod".into(),
+            host: "a.example".into(),
+            port: 22,
+            protocol: Protocol::Sftp,
+            username: "ada".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        }
+    }
 
     #[test]
     fn queue_transfer_clears_worker_cancel_requested() {
@@ -1507,18 +1526,19 @@ mod worker_flag_tests {
 
     #[test]
     fn retry_last_failed_clears_worker_cancel_requested() {
+        let info = site();
         let mut s = AppState {
             worker_cancel_requested: true,
+            active_connection: Some(info.clone()),
             ..Default::default()
         };
-        s.queue.mark_failed(TransferJob::new(
-            "/tmp/a",
-            "/pub/a",
-            TransferDirection::Upload,
-        ));
+        let mut job = TransferJob::new("/tmp/a", "/pub/a", TransferDirection::Upload);
+        job.stamp_site(&info);
+        s.queue.mark_failed(job);
         reduce(&mut s, Action::RetryLastFailed);
         assert!(!s.worker_cancel_requested);
         assert_eq!(s.queue.pending.len(), 1);
+        assert!(!s.status.contains("s3cret-value"));
     }
 
     #[test]
@@ -1558,7 +1578,10 @@ mod worker_flag_tests {
 mod reduce_table_tests {
     use super::*;
     use crate::{AppState, SelectPolicy};
-    use dd_ftp_core::{EntryKind, FileEntry, TransferDirection, TransferJob, TransferStatus};
+    use dd_ftp_core::{
+        ConnectionInfo, EntryKind, FileEntry, Protocol, TransferDirection, TransferJob,
+        TransferStatus,
+    };
 
     fn fe(name: &str) -> FileEntry {
         FileEntry {
@@ -1573,6 +1596,26 @@ mod reduce_table_tests {
 
     fn job(local: &str, remote: &str) -> TransferJob {
         TransferJob::new(local, remote, TransferDirection::Upload)
+    }
+
+    fn site() -> ConnectionInfo {
+        ConnectionInfo {
+            name: "prod".into(),
+            host: "a.example".into(),
+            port: 22,
+            protocol: Protocol::Sftp,
+            username: "ada".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        }
+    }
+
+    fn on_site(state: &mut AppState, mut job: TransferJob) -> TransferJob {
+        let info = site();
+        job.stamp_site(&info);
+        state.active_connection = Some(info);
+        job
     }
 
     #[test]
@@ -1854,7 +1897,7 @@ mod reduce_table_tests {
         s.set_focus(FocusPane::Queue);
         reduce(&mut s, Action::QueueTransfer(job("/tmp/a", "/pub/a")));
         reduce(&mut s, Action::QueueTransfer(job("/tmp/b", "/pub/b")));
-        let fail = job("/tmp/c", "/pub/c");
+        let fail = on_site(&mut s, job("/tmp/c", "/pub/c"));
         let fail_id = fail.id;
         s.queue.mark_failed(fail);
         assert_eq!(s.visible_queue().len(), 3);
@@ -1895,8 +1938,8 @@ mod reduce_table_tests {
     #[test]
     fn retry_failed_moves_that_job_to_pending() {
         let mut s = AppState::default();
-        let a = job("/tmp/a", "/pub/a");
-        let b = job("/tmp/b", "/pub/b");
+        let a = on_site(&mut s, job("/tmp/a", "/pub/a"));
+        let b = on_site(&mut s, job("/tmp/b", "/pub/b"));
         let a_id = a.id;
         s.queue.mark_failed(a);
         s.queue.mark_failed(b);
@@ -1905,6 +1948,46 @@ mod reduce_table_tests {
         assert_eq!(s.queue.pending[0].id, a_id);
         assert_eq!(s.queue.failed.len(), 1);
         assert_eq!(s.selected_queue_job().map(|j| j.id), Some(a_id));
+    }
+
+    #[test]
+    fn retry_on_a_different_site_stays_failed() {
+        let mut s = AppState {
+            worker_cancel_requested: true,
+            ..Default::default()
+        };
+        let home = on_site(&mut s, job("/tmp/a", "/pub/a"));
+        let mut away = job("/tmp/b", "/pub/b");
+        away.stamp_site(&ConnectionInfo {
+            name: String::new(),
+            host: "b.example".into(),
+            port: 21,
+            protocol: Protocol::Ftp,
+            username: "bea".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        });
+        s.active_connection = Some(ConnectionInfo {
+            name: "backup".into(),
+            host: "c.example".into(),
+            port: 22,
+            protocol: Protocol::Sftp,
+            username: "cy".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        });
+        s.queue.mark_failed(home);
+        s.queue.mark_failed(away);
+        reduce(&mut s, Action::RetryAllFailed);
+        assert!(s.worker_cancel_requested);
+        assert!(s.queue.pending.is_empty());
+        assert_eq!(s.queue.failed.len(), 2);
+        assert!(s.status.contains("prod (1)"));
+        assert!(s.status.contains("bea@b.example:21 (1)"));
+        assert!(s.status.contains("Nothing was transferred"));
+        assert!(!s.status.contains("s3cret-value"));
     }
 
     #[test]

@@ -17,4 +17,6 @@ pub use new_file::{
     NEW_FILE_EXISTS_PREFIX, NEW_FILE_UNPROVEN_PREFIX,
 };
 pub use traits::{ProgressCb, RemoteSession};
-pub use transfer::{TransferDirection, TransferJob, TransferStatus};
+pub use transfer::{
+    reconnect_offer, retry_status, JobSite, TransferDirection, TransferJob, TransferStatus,
+};

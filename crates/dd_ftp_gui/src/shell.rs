@@ -15,8 +15,9 @@ use dd_ftp_app::{
 };
 use dd_ftp_core::{
     ConnectionInfo, EntryKind, FileEntry, Protocol, TransferDirection, TransferJob, TransferStatus,
+    retry_status,
 };
-use dd_ftp_transfer::TransferQueue;
+use dd_ftp_transfer::{RetryPick, TransferQueue};
 use uuid::Uuid;
 
 use crate::files;
@@ -2071,6 +2072,9 @@ impl Shell {
         let mut job = TransferJob::new(file.local_path, file.remote_path, file.direction);
         job.size_bytes = file.size_bytes;
         job.delete_source = file.delete_source;
+        if let Some(info) = self.active_connection.as_ref() {
+            job.stamp_site(info);
+        }
         self.queue.enqueue(job);
         self.status = format!("Queue: {} pending", self.queue.pending.len());
     }
@@ -2206,6 +2210,14 @@ impl Shell {
     }
 
     fn pump_workers(&mut self) {
+        if self.connected {
+            let refused = self
+                .queue
+                .refuse_other_sites(self.active_connection.as_ref());
+            if !refused.is_empty() && self.queue.pending.is_empty() {
+                self.status = retry_status(0, &refused);
+            }
+        }
         let max = self.session_workers.max(1);
         let info = self.active_connection.clone();
         while xfer::should_spawn(
@@ -2437,12 +2449,7 @@ impl Shell {
                 }
             }
             "x" | "delete" => self.cancel_highlighted(),
-            "shift-a" => {
-                let count = self.queue.retry_all_failed();
-                self.cancel_all = false;
-                self.status = format!("Retrying {count} failed");
-                self.pump_workers();
-            }
+            "shift-a" => self.retry_picked(RetryPick::All),
             _ => {}
         }
     }
@@ -2481,16 +2488,37 @@ impl Shell {
     }
 
     fn retry_failed_jobs(&mut self) {
-        self.cancel_all = false;
-        if self.pane == Pane::Queue
-            && let Some(job) = self.queue_rows().get(self.queue_index)
-            && job.status == TransferStatus::Failed
-        {
-            self.queue.retry_failed(job.id);
+        let pick = if self.pane == Pane::Queue {
+            match self
+                .queue_rows()
+                .get(self.queue_index)
+                .filter(|job| job.status == TransferStatus::Failed)
+                .map(|job| job.id)
+            {
+                Some(id) => RetryPick::One(id),
+                None => RetryPick::Last,
+            }
         } else {
-            self.queue.retry_last_failed();
+            RetryPick::Last
+        };
+        self.retry_picked(pick);
+    }
+
+    fn retry_picked(&mut self, pick: RetryPick) {
+        let active = self.active_connection.clone();
+        let plan = self.queue.plan_retry(pick, active.as_ref());
+        if plan.recheck.is_empty() {
+            self.status = retry_status(0, &plan.refused);
+            return;
         }
-        self.pump_workers();
+        self.cancel_all = false;
+        let count = plan.recheck.len();
+        let refused = plan.refused.clone();
+        for job in plan.recheck {
+            self.pending_scan.push_back(PendingFile::from_job(&job));
+        }
+        self.status = retry_status(count, &refused);
+        self.drain_scan();
     }
 
     fn cancel_transfers(&mut self) {
@@ -4819,6 +4847,9 @@ impl Shell {
         );
         job.size_bytes = size;
         job.edit_after = true;
+        if let Some(info) = self.active_connection.as_ref() {
+            job.stamp_site(info);
+        }
         self.cancel_all = false;
         self.queue.enqueue(job);
         self.pump_workers();
@@ -4966,6 +4997,9 @@ impl Shell {
             TransferDirection::Upload,
         );
         job.size_bytes = size;
+        if let Some(info) = self.active_connection.as_ref() {
+            job.stamp_site(info);
+        }
         self.cancel_all = false;
         self.queue.enqueue(job);
         self.pump_workers();
@@ -4983,6 +5017,37 @@ impl Shell {
         } else {
             let _ = std::fs::remove_file(&edit.local_path);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_failed_upload(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        site: Option<&ConnectionInfo>,
+    ) {
+        let mut job = TransferJob::new(
+            local.to_string_lossy().to_string(),
+            remote,
+            TransferDirection::Upload,
+        );
+        job.delete_source = true;
+        if let Some(info) = site.or(self.active_connection.as_ref()) {
+            job.stamp_site(info);
+        }
+        job.last_error = Some("move failed".into());
+        self.queue.mark_failed(job);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_for_test(&self) -> Option<ConnectionInfo> {
+        self.active_connection.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn switch_site_for_test(&mut self, info: ConnectionInfo) {
+        self.active_connection = Some(info);
+        self.connected = true;
     }
 
     #[cfg(test)]

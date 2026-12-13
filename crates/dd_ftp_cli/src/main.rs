@@ -7,7 +7,7 @@ mod paths;
 mod session;
 mod workers;
 
-use std::{future::poll_fn, io, path::Path, time::Duration};
+use std::{future::poll_fn, io, time::Duration};
 
 use anyhow::Result;
 use crossterm::{
@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = AppState {
-        local_entries: local_list("."),
+        local_entries: local_list(".").unwrap_or_default(),
         quick_connect: connection_info_from_env(),
         ..Default::default()
     };
@@ -72,9 +72,9 @@ async fn main() -> Result<()> {
                 },
             );
             if let Some(path) = cfg.last_local_cwd.as_deref() {
-                if Path::new(path).is_dir() {
+                if let Ok(entries) = local_list(path) {
                     app.local_cwd = path.to_string();
-                    app.local_entries = local_list(path);
+                    app.local_entries = entries;
                 }
             }
         }

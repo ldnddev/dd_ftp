@@ -38,7 +38,8 @@ pub fn prefer_name(private_key: &str, cwd: &Path) -> Option<String> {
     if parent == cwd { Some(name) } else { None }
 }
 
-pub fn list_dir(path: &Path) -> Vec<FileEntry> {
+pub fn list_dir(path: &Path) -> std::io::Result<Vec<FileEntry>> {
+    let read = std::fs::read_dir(path)?;
     let cwd = path.display().to_string();
     let parent = path
         .parent()
@@ -46,21 +47,19 @@ pub fn list_dir(path: &Path) -> Vec<FileEntry> {
         .map(|parent| parent.display().to_string())
         .unwrap_or_else(|| cwd.clone());
     let mut entries = vec![file_entry(".", &cwd, true), file_entry("..", &parent, true)];
-    if let Ok(read) = std::fs::read_dir(path) {
-        for item in read.flatten() {
-            let Ok(meta) = item.metadata() else {
-                continue;
-            };
-            let name = item.file_name().to_string_lossy().into_owned();
-            entries.push(file_entry(
-                &name,
-                &item.path().display().to_string(),
-                meta.is_dir(),
-            ));
-        }
+    for item in read.flatten() {
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        let name = item.file_name().to_string_lossy().into_owned();
+        entries.push(file_entry(
+            &name,
+            &item.path().display().to_string(),
+            meta.is_dir(),
+        ));
     }
     entries.sort_by(|a, b| cmp_file_entries(a, b, SortKey::Name, true));
-    entries
+    Ok(entries)
 }
 
 fn expand_tilde(home: Option<&Path>, raw: &str) -> PathBuf {
@@ -109,6 +108,7 @@ mod tests {
             Some("id_ed25519")
         );
         let names: Vec<_> = list_dir(&start)
+            .expect("list")
             .into_iter()
             .map(|entry| entry.name)
             .collect();

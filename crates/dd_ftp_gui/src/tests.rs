@@ -614,6 +614,103 @@ fn session_connects_lists_changes_directory_and_disconnects(cx: &mut TestAppCont
     });
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn denied_local_directory_stays_put_and_r_retries_it(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("keep.txt"), b"k").unwrap();
+    let locked = files.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+    perms.set_mode(0o000);
+    std::fs::set_permissions(&locked, perms).unwrap();
+    let restore = locked.clone();
+    let _restore = scopeguard_mode(restore);
+    let mut options = opts(dir.path());
+    options.local_cwd = files.clone();
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        shell.handle_key("down", cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("enter", cx);
+        let text = shell.visible_text();
+        if !text.contains("Couldn't open") {
+            return;
+        }
+        assert!(text.contains("keep.txt"), "{text}");
+        assert!(
+            text.contains(&format!("Still in {}.", files.display())),
+            "{text}"
+        );
+        shell.handle_key("r", cx);
+        let retried = shell.visible_text();
+        assert!(retried.contains("keep.txt"), "{retried}");
+        assert!(
+            retried.contains(&format!("Couldn't open {}.", locked.display())),
+            "{retried}"
+        );
+        assert!(
+            retried.contains(&format!("Still in {}.", files.display())),
+            "{retried}"
+        );
+    });
+}
+
+#[gpui::test]
+fn denied_remote_directory_stays_put_and_r_retries_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tree = crate::session::FakeTree::empty();
+    tree.dirs.insert(
+        "/".into(),
+        vec![
+            crate::session::entry("locked", true),
+            crate::session::entry("stay.txt", false),
+        ],
+    );
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::fake(tree);
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        shell.fill_quick_connect(&secret_form(Protocol::Sftp));
+        shell.handle_key("c", cx);
+        let connected = until(shell, "Connected via SFTP");
+        assert!(connected.contains("stay.txt"), "{connected}");
+        shell.handle_key("2", cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("enter", cx);
+        let denied = until(shell, "Couldn't open /locked. Still in /.");
+        assert!(denied.lines().any(|line| line == "remote:/"), "{denied}");
+        assert!(denied.contains("stay.txt"), "{denied}");
+        shell.handle_key("r", cx);
+        let retried = until(shell, "Couldn't open /locked. Still in /.");
+        assert!(retried.lines().any(|line| line == "remote:/"), "{retried}");
+        assert!(retried.contains("stay.txt"), "{retried}");
+    });
+}
+
+#[cfg(unix)]
+fn scopeguard_mode(path: std::path::PathBuf) -> impl Drop {
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&self.0) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    let _ = std::fs::set_permissions(&self.0, perms);
+                }
+            }
+        }
+    }
+    Restore(path)
+}
+
 #[gpui::test]
 fn refused_host_key_leaves_the_pane_disconnected(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

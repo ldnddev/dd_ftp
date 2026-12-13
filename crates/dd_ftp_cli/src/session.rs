@@ -134,10 +134,21 @@ pub(crate) enum IoMessage {
     LocalListDone {
         generation: u64,
         path: String,
-        entries: Vec<FileEntry>,
+        result: Result<Vec<FileEntry>, String>,
         select: SelectPolicy,
         ok_status: Option<String>,
     },
+}
+
+/// A directory the user asked to open and that the listing refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NavRetry {
+    Local(String),
+    Remote(String),
+}
+
+pub(crate) fn couldnt_open(path: &str, current: &str) -> String {
+    format!("Couldn't open {path}. Still in {current}.")
 }
 
 /// CLI-owned sockets and in-flight IO. No `dyn RemoteSession`.
@@ -177,6 +188,11 @@ pub(crate) struct Runtime {
     pub edit_session: Option<PendingEdit>,
     pub editor_ready: bool,
     pub edit_check_remote: bool,
+    /// The in-flight remote list is a navigation. Refresh and edit recheck leave this false.
+    pub commit_remote_cwd: bool,
+    /// Remote path requested by a connect. Assigned only after the listing succeeds.
+    pub pending_remote_cwd: Option<String>,
+    pub nav_retry: Option<NavRetry>,
 }
 
 impl Runtime {
@@ -212,6 +228,9 @@ impl Runtime {
             edit_session: None,
             editor_ready: false,
             edit_check_remote: false,
+            commit_remote_cwd: false,
+            pending_remote_cwd: None,
+            nav_retry: None,
         }
     }
 
@@ -260,12 +279,14 @@ impl Runtime {
         path: String,
         select: SelectPolicy,
         drain: bool,
+        commit_cwd: bool,
     ) {
         if io_busy(self) {
             return;
         }
         self.list_select = select;
         self.drain_list = drain;
+        self.commit_remote_cwd = commit_cwd && !drain;
         let gen = self.generation;
         self.in_flight = Some(InFlight::List {
             generation: gen,
@@ -512,11 +533,11 @@ pub(crate) fn request_local_list(
     runtime.local_list_pending = true;
     let io_tx = runtime.io_tx.clone();
     tokio::task::spawn_blocking(move || {
-        let entries = local_list(&path);
+        let result = local_list(&path).map_err(|err| err.to_string());
         let _ = io_tx.send(IoMessage::LocalListDone {
             generation: gen,
             path,
-            entries,
+            result,
             select,
             ok_status,
         });
@@ -551,8 +572,9 @@ pub(crate) fn list_remote(
     runtime: &mut Runtime,
     path: String,
     select: SelectPolicy,
+    commit_cwd: bool,
 ) {
-    runtime.request_list(app, path, select, false);
+    runtime.request_list(app, path, select, false, commit_cwd);
 }
 
 pub(crate) fn relist_remote(app: &mut AppState, runtime: &mut Runtime) {
@@ -563,6 +585,7 @@ pub(crate) fn relist_remote(app: &mut AppState, runtime: &mut Runtime) {
         runtime,
         app.remote_cwd.clone(),
         SelectPolicy::PreserveName,
+        false,
     );
 }
 
@@ -573,7 +596,7 @@ pub(crate) fn request_list(
     select: SelectPolicy,
     drain: bool,
 ) {
-    runtime.request_list(app, path, select, drain);
+    runtime.request_list(app, path, select, drain, false);
 }
 
 pub(crate) fn request_fs(app: &mut AppState, runtime: &mut Runtime, kind: FsKind, path: String) {
@@ -604,6 +627,7 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                 return;
             }
             runtime.in_flight = None;
+            let pending_cwd = runtime.pending_remote_cwd.take();
             match result {
                 Ok(ConnectOk::Sftp {
                     info,
@@ -611,6 +635,9 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                     entries,
                 }) => {
                     runtime.handle = Some(SessionHandle::Sftp(sftp));
+                    if let Some(cwd) = pending_cwd {
+                        app.remote_cwd = cwd;
+                    }
                     reduce(app, Action::SetConnected(true));
                     reduce(
                         app,
@@ -631,6 +658,9 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                     entries,
                 }) => {
                     runtime.handle = Some(SessionHandle::Ftp(ftp));
+                    if let Some(cwd) = pending_cwd {
+                        app.remote_cwd = cwd;
+                    }
                     reduce(app, Action::SetConnected(true));
                     reduce(
                         app,
@@ -674,6 +704,7 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                 return;
             }
             runtime.in_flight = None;
+            let commit_cwd = std::mem::replace(&mut runtime.commit_remote_cwd, false);
             if runtime.drain_list {
                 runtime.drain_list = false;
                 handle_drain_list_result(app, runtime, result);
@@ -710,6 +741,12 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
             }
             match result {
                 Ok(entries) => {
+                    if commit_cwd {
+                        app.remote_cwd = path;
+                        if matches!(runtime.nav_retry, Some(NavRetry::Remote(_))) {
+                            runtime.nav_retry = None;
+                        }
+                    }
                     let select = runtime.list_select;
                     reduce(app, Action::SetRemoteEntries { entries, select });
                     if let Some(status) = runtime.list_ok_status.take() {
@@ -717,10 +754,16 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                     }
                 }
                 Err(err) => {
-                    reduce(
-                        app,
-                        Action::ShowError(format!("{}: {err}", runtime.list_err_prefix)),
-                    );
+                    runtime.list_ok_status = None;
+                    if commit_cwd && path != app.remote_cwd {
+                        runtime.nav_retry = Some(NavRetry::Remote(path.clone()));
+                        reduce(app, Action::SetStatus(couldnt_open(&path, &app.remote_cwd)));
+                    } else {
+                        reduce(
+                            app,
+                            Action::ShowError(format!("{}: {err}", runtime.list_err_prefix)),
+                        );
+                    }
                 }
             }
             maybe_resume_drain(app, runtime);
@@ -841,7 +884,7 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
         IoMessage::LocalListDone {
             generation,
             path,
-            entries,
+            result,
             select,
             ok_status,
         } => {
@@ -849,12 +892,34 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                 return;
             }
             runtime.local_list_pending = false;
-            if path != app.local_cwd {
-                return;
-            }
-            reduce(app, Action::SetLocalEntries { entries, select });
-            if let Some(status) = ok_status {
-                reduce(app, Action::SetStatus(status));
+            match result {
+                Ok(entries) => {
+                    let previous = app.local_cwd.clone();
+                    let arrived = path != previous;
+                    if arrived
+                        || matches!(&runtime.nav_retry, Some(NavRetry::Local(failed)) if failed == &path)
+                    {
+                        if matches!(runtime.nav_retry, Some(NavRetry::Local(_))) {
+                            runtime.nav_retry = None;
+                        }
+                    }
+                    app.local_cwd = path;
+                    reduce(app, Action::SetLocalEntries { entries, select });
+                    if let Some(status) = ok_status {
+                        reduce(app, Action::SetStatus(status));
+                    }
+                }
+                Err(err) => {
+                    if path != app.local_cwd {
+                        runtime.nav_retry = Some(NavRetry::Local(path.clone()));
+                        reduce(app, Action::SetStatus(couldnt_open(&path, &app.local_cwd)));
+                    } else {
+                        reduce(
+                            app,
+                            Action::SetStatus(format!("Couldn't open {path}: {err}")),
+                        );
+                    }
+                }
             }
         }
     }
@@ -933,14 +998,13 @@ pub(crate) fn connect_off_thread(app: &mut AppState, runtime: &mut Runtime, info
     let gen = runtime.generation;
     runtime.in_flight = Some(InFlight::Connect { generation: gen });
 
-    app.remote_cwd = if info.initial_path.trim().is_empty() {
+    let list_path = if info.initial_path.trim().is_empty() {
         "/".to_string()
     } else {
         info.initial_path.clone()
     };
+    runtime.pending_remote_cwd = Some(list_path.clone());
     reduce(app, Action::Connect(info.clone()));
-
-    let list_path = app.remote_cwd.clone();
     let io_tx = runtime.io_tx.clone();
     tokio::spawn(async move {
         let label = format!(
@@ -1272,7 +1336,7 @@ pub(crate) fn finish_edit_after_editor(app: &mut AppState, runtime: &mut Runtime
     runtime.edit_check_remote = true;
     runtime.list_ok_status = None;
     runtime.list_err_prefix = "Remote list failed".to_string();
-    list_remote(app, runtime, parent, SelectPolicy::PreserveName);
+    list_remote(app, runtime, parent, SelectPolicy::PreserveName, false);
 }
 
 pub(crate) fn finish_edit_after_relist(
@@ -2949,14 +3013,14 @@ mod scan_tests {
             IoMessage::LocalListDone {
                 generation: 2,
                 path: "/tmp".into(),
-                entries: vec![FileEntry {
+                result: Ok(vec![FileEntry {
                     name: "stale.txt".into(),
                     path: "/tmp/stale.txt".into(),
                     kind: EntryKind::File,
                     size: 1,
                     modified: None,
                     permissions: None,
-                }],
+                }]),
                 select: SelectPolicy::Reset,
                 ok_status: Some("stale".into()),
             },
@@ -2971,14 +3035,14 @@ mod scan_tests {
             IoMessage::LocalListDone {
                 generation: 3,
                 path: "/tmp".into(),
-                entries: vec![FileEntry {
+                result: Ok(vec![FileEntry {
                     name: "fresh.txt".into(),
                     path: "/tmp/fresh.txt".into(),
                     kind: EntryKind::File,
                     size: 1,
                     modified: None,
                     permissions: None,
-                }],
+                }]),
                 select: SelectPolicy::Reset,
                 ok_status: Some("Local cwd: /tmp".into()),
             },
@@ -2987,6 +3051,140 @@ mod scan_tests {
         assert_eq!(app.local_entries.len(), 1);
         assert_eq!(app.local_entries[0].name, "fresh.txt");
         assert_eq!(app.status, "Local cwd: /tmp");
+    }
+
+    #[test]
+    fn denied_remote_list_keeps_the_previous_directory() {
+        use dd_ftp_core::{EntryKind, FileEntry};
+        let stay = FileEntry {
+            name: "stay.txt".into(),
+            path: "/pub/stay.txt".into(),
+            kind: EntryKind::File,
+            size: 4,
+            modified: None,
+            permissions: None,
+        };
+        let mut app = AppState {
+            connected: true,
+            remote_cwd: "/pub".into(),
+            remote_entries: vec![stay.clone()],
+            ..Default::default()
+        };
+        let (mut runtime, _rx) = test_runtime();
+        runtime.generation = 1;
+        runtime.commit_remote_cwd = true;
+        runtime.in_flight = Some(InFlight::List {
+            generation: 1,
+            path: "/pub/nope".into(),
+        });
+        handle_io_message(
+            &mut app,
+            &mut runtime,
+            IoMessage::ListDone {
+                generation: 1,
+                path: "/pub/nope".into(),
+                result: Err(anyhow::anyhow!("permission denied")),
+            },
+        );
+        assert_eq!(app.remote_cwd, "/pub");
+        assert_eq!(app.remote_entries.len(), 1);
+        assert_eq!(app.remote_entries[0].name, stay.name);
+        assert_eq!(app.status, "Couldn't open /pub/nope. Still in /pub.");
+        assert_eq!(
+            runtime.nav_retry,
+            Some(NavRetry::Remote("/pub/nope".into()))
+        );
+        assert!(!runtime.commit_remote_cwd);
+
+        runtime.in_flight = Some(InFlight::List {
+            generation: 1,
+            path: "/pub/ok".into(),
+        });
+        runtime.commit_remote_cwd = true;
+        handle_io_message(
+            &mut app,
+            &mut runtime,
+            IoMessage::ListDone {
+                generation: 1,
+                path: "/pub/ok".into(),
+                result: Ok(vec![FileEntry {
+                    name: "inside.txt".into(),
+                    path: "/pub/ok/inside.txt".into(),
+                    kind: EntryKind::File,
+                    size: 1,
+                    modified: None,
+                    permissions: None,
+                }]),
+            },
+        );
+        assert_eq!(app.remote_cwd, "/pub/ok");
+        assert_eq!(app.remote_entries[0].name, "inside.txt");
+        assert!(runtime.nav_retry.is_none());
+    }
+
+    #[test]
+    fn denied_local_list_keeps_rows_until_a_later_success() {
+        use dd_ftp_core::{EntryKind, FileEntry};
+        let stay = FileEntry {
+            name: "stay.txt".into(),
+            path: "/tmp/stay.txt".into(),
+            kind: EntryKind::File,
+            size: 2,
+            modified: None,
+            permissions: None,
+        };
+        let mut app = AppState {
+            local_cwd: "/tmp".into(),
+            local_entries: vec![stay.clone()],
+            selected_local: 0,
+            ..Default::default()
+        };
+        let (mut runtime, _rx) = test_runtime();
+        runtime.local_list_gen = 1;
+        runtime.local_list_pending = true;
+        handle_io_message(
+            &mut app,
+            &mut runtime,
+            IoMessage::LocalListDone {
+                generation: 1,
+                path: "/tmp/nope".into(),
+                result: Err("Permission denied".into()),
+                select: SelectPolicy::Reset,
+                ok_status: Some("Local cwd: /tmp/nope".into()),
+            },
+        );
+        assert_eq!(app.local_cwd, "/tmp");
+        assert_eq!(app.local_entries.len(), 1);
+        assert_eq!(app.local_entries[0].name, stay.name);
+        assert_eq!(app.selected_local, 0);
+        assert_eq!(app.status, "Couldn't open /tmp/nope. Still in /tmp.");
+        assert_eq!(runtime.nav_retry, Some(NavRetry::Local("/tmp/nope".into())));
+        assert!(!runtime.local_list_pending);
+
+        runtime.local_list_gen = 2;
+        runtime.local_list_pending = true;
+        handle_io_message(
+            &mut app,
+            &mut runtime,
+            IoMessage::LocalListDone {
+                generation: 2,
+                path: "/tmp/ok".into(),
+                result: Ok(vec![FileEntry {
+                    name: "inside.txt".into(),
+                    path: "/tmp/ok/inside.txt".into(),
+                    kind: EntryKind::File,
+                    size: 1,
+                    modified: None,
+                    permissions: None,
+                }]),
+                select: SelectPolicy::Reset,
+                ok_status: Some("Local cwd: /tmp/ok".into()),
+            },
+        );
+        assert_eq!(app.local_cwd, "/tmp/ok");
+        assert_eq!(app.local_entries[0].name, "inside.txt");
+        assert!(runtime.nav_retry.is_none());
+        assert_eq!(app.status, "Local cwd: /tmp/ok");
     }
 
     #[test]

@@ -257,17 +257,8 @@ impl ShellOptions {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let home = theme_load::home_dir();
         let app_config_path = AppConfig::default_path();
-        let mut local_cwd = cwd.clone();
-        if let Ok(cfg) = AppConfig::load_or_default()
-            && let Some(path) = cfg.last_local_cwd.as_deref()
-        {
-            let candidate = PathBuf::from(path);
-            if candidate.is_dir() {
-                local_cwd = candidate;
-            }
-        }
         Self {
-            local_cwd,
+            local_cwd: cwd.clone(),
             gui_path: prefs::settings_path(),
             app_config_path,
             load_app_config: true,
@@ -287,6 +278,13 @@ impl ShellOptions {
             edit_cache: None,
         }
     }
+}
+
+/// A directory the user asked to open and that the listing refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NavRetry {
+    Local(String),
+    Remote(String),
 }
 
 pub struct Shell {
@@ -360,6 +358,8 @@ pub struct Shell {
     generation: u64,
     connected: bool,
     remote_cwd: String,
+    commit_remote_cwd: bool,
+    nav_retry: Option<NavRetry>,
     remote_entries: Vec<FileEntry>,
     remote_index: usize,
     remote_scroll: ScrollHandle,
@@ -481,6 +481,8 @@ impl Shell {
             generation: 0,
             connected: false,
             remote_cwd: "/".to_string(),
+            commit_remote_cwd: false,
+            nav_retry: None,
             remote_entries: Vec::new(),
             remote_index: 0,
             remote_scroll: ScrollHandle::new(),
@@ -524,20 +526,27 @@ impl Shell {
             test_editor: None,
         };
         shell.follow_stamp = ldnddev_theme::follow_stamp(&shell.omarchy);
-        if opts.load_app_config {
-            shell.load_app_config();
-        }
-        shell.batch_policy = shell.session_overwrite;
         if opts.load_user_sites {
             shell.load_sites();
         }
         shell.absorb_site_passwords();
-        shell.session_last_local = TextField::from_str(&shell.local_cwd.display().to_string());
         if let Some(info) = env_info {
             shell.apply_form(&info);
         }
         shell.apply_startup_bookmark();
-        shell.reload_local(Reselect::Reset);
+        let saved_cwd = if opts.load_app_config {
+            shell.load_app_config()
+        } else {
+            None
+        };
+        shell.batch_policy = shell.session_overwrite;
+        if let Some(path) = saved_cwd.filter(|path| path != &shell.local_cwd) {
+            shell.goto_local(path);
+        }
+        if shell.entries.is_empty() {
+            shell.reload_local(Reselect::Reset);
+        }
+        shell.session_last_local = TextField::from_str(&shell.local_cwd.display().to_string());
         if opts.tick {
             shell.arm_follow(cx);
         }
@@ -547,13 +556,13 @@ impl Shell {
         shell
     }
 
-    fn load_app_config(&mut self) {
+    fn load_app_config(&mut self) -> Option<PathBuf> {
         let Ok(text) = std::fs::read_to_string(&self.app_config_path) else {
-            return;
+            return None;
         };
         let Ok(cfg) = AppConfig::from_toml(&text) else {
             self.push_toast("Could not read dd_ftp.toml".to_string());
-            return;
+            return None;
         };
         self.session_editor = TextField::from_str(&cfg.editor_or_empty());
         self.session_workers = cfg.worker_max_or_default();
@@ -561,12 +570,7 @@ impl Shell {
         self.hide_dotfiles = cfg.hide_dotfiles;
         self.session_overwrite = OverwritePolicy::from_config(cfg.overwrite_policy_or_default());
         self.session_auto_connect = cfg.auto_connect_default;
-        if let Some(path) = cfg.last_local_cwd.as_deref() {
-            let candidate = PathBuf::from(path);
-            if candidate.is_dir() {
-                self.local_cwd = candidate;
-            }
-        }
+        cfg.last_local_cwd.map(PathBuf::from)
     }
 
     fn load_sites(&mut self) {
@@ -657,7 +661,11 @@ impl Shell {
             Reselect::Reset => None,
             Reselect::KeepName => self.selected_name(),
         };
-        self.entries = listing::list_dir(&self.local_cwd);
+        let Ok(entries) = listing::list_dir(&self.local_cwd) else {
+            self.status = format!("Couldn't open {}.", self.local_cwd.display());
+            return;
+        };
+        self.entries = entries;
         match select {
             Reselect::Reset => {
                 self.marks.clear();
@@ -711,22 +719,40 @@ impl Shell {
     }
 
     fn goto_local(&mut self, path: PathBuf) {
-        if path == self.local_cwd || !path.is_dir() {
+        if path == self.local_cwd {
             return;
         }
-        self.local_cwd = path;
-        self.reload_local(Reselect::Reset);
+        match listing::list_dir(&path) {
+            Ok(entries) => {
+                self.local_cwd = path;
+                self.entries = entries;
+                self.marks.clear();
+                self.mark_anchor = None;
+                if matches!(self.nav_retry, Some(NavRetry::Local(_))) {
+                    self.nav_retry = None;
+                }
+                self.reselect(None);
+                self.status = format!("Local cwd: {}", self.local_cwd.display());
+            }
+            Err(_) => {
+                self.nav_retry = Some(NavRetry::Local(path.display().to_string()));
+                self.status = format!(
+                    "Couldn't open {}. Still in {}.",
+                    path.display(),
+                    self.local_cwd.display()
+                );
+            }
+        }
     }
 
     fn parent_local(&mut self) {
         let Some(parent) = self.local_cwd.parent() else {
             return;
         };
-        if parent.as_os_str().is_empty() || !parent.is_dir() {
+        if parent.as_os_str().is_empty() {
             return;
         }
-        self.local_cwd = parent.to_path_buf();
-        self.reload_local(Reselect::Reset);
+        self.goto_local(parent.to_path_buf());
     }
 
     fn follow_segment(&mut self, index: usize, double: bool) {
@@ -752,8 +778,7 @@ impl Shell {
         match listing::segment_action(&segments, index, double) {
             Some(SegmentAction::Parent) => self.parent_remote(cx),
             Some(SegmentAction::Goto(target)) if target != self.remote_cwd => {
-                self.remote_cwd = target.clone();
-                self.request_remote_list(target, Reselect::Reset, cx);
+                self.request_remote_list(target, Reselect::Reset, true, cx);
             }
             Some(SegmentAction::Goto(_)) | None => {}
         }
@@ -1307,7 +1332,6 @@ impl Shell {
             username: info.username.clone(),
             protocol: info.protocol,
         });
-        self.remote_cwd = path.clone();
         self.busy_reason = Some("busy: connecting".to_string());
         self.inflight = Some(InFlight::Connect);
         self.session.connect(generation, info, path);
@@ -1456,7 +1480,14 @@ impl Shell {
                 let select = self.remote_reselect;
                 let edit_relist = self.edit_relist;
                 self.edit_relist = false;
-                self.remote_cwd = path;
+                let commit = self.commit_remote_cwd;
+                self.commit_remote_cwd = false;
+                if commit {
+                    self.remote_cwd = path.clone();
+                    if matches!(self.nav_retry, Some(NavRetry::Remote(_))) {
+                        self.nav_retry = None;
+                    }
+                }
                 self.finish_remote_list(entries.clone(), select);
                 if edit_relist {
                     self.list_ok_status = None;
@@ -1474,6 +1505,12 @@ impl Shell {
                 if generation != self.generation {
                     return;
                 }
+                let list_path = match &self.inflight {
+                    Some(InFlight::List { path }) => Some(path.clone()),
+                    _ => None,
+                };
+                let commit = self.commit_remote_cwd;
+                self.commit_remote_cwd = false;
                 let message = session::redact(&message, self.password_secret());
                 self.inflight = None;
                 self.busy_reason = None;
@@ -1484,7 +1521,6 @@ impl Shell {
                     self.remote_index = 0;
                     self.active_connection = None;
                 }
-                self.status = message.clone();
                 if self.edit_relist {
                     self.edit_relist = false;
                     let detail = message
@@ -1496,7 +1532,18 @@ impl Shell {
                     if let Some(path) = self.edit.as_ref().map(|edit| edit.remote_path.clone()) {
                         self.enqueue_edit_upload(path);
                     }
+                } else if commit
+                    && list_path
+                        .as_ref()
+                        .is_some_and(|path| path != &self.remote_cwd)
+                {
+                    let path = list_path.expect("list path");
+                    self.nav_retry = Some(NavRetry::Remote(path.clone()));
+                    let notice = format!("Couldn't open {path}. Still in {}.", self.remote_cwd);
+                    self.status = notice.clone();
+                    self.push_toast(notice);
                 } else {
+                    self.status = message.clone();
                     self.push_toast(message);
                 }
             }
@@ -1573,10 +1620,17 @@ impl Shell {
         rows
     }
 
-    fn request_remote_list(&mut self, path: String, select: Reselect, cx: &mut Context<Self>) {
+    fn request_remote_list(
+        &mut self,
+        path: String,
+        select: Reselect,
+        commit: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.connected || self.inflight.is_some() {
             return;
         }
+        self.commit_remote_cwd = commit;
         self.list_ok_status = None;
         self.remote_reselect = select;
         self.busy_reason = Some("busy: listing remote".to_string());
@@ -1614,8 +1668,7 @@ impl Shell {
                 return;
             }
         };
-        self.remote_cwd = next.clone();
-        self.request_remote_list(next, Reselect::Reset, cx);
+        self.request_remote_list(next, Reselect::Reset, true, cx);
     }
 
     fn parent_remote(&mut self, cx: &mut Context<Self>) {
@@ -1626,16 +1679,19 @@ impl Shell {
         if next == self.remote_cwd {
             return;
         }
-        self.remote_cwd = next.clone();
-        self.request_remote_list(next, Reselect::Reset, cx);
+        self.request_remote_list(next, Reselect::Reset, true, cx);
     }
 
     fn refresh_remote(&mut self, cx: &mut Context<Self>) {
         if !self.connected || self.inflight.is_some() {
             return;
         }
+        if let Some(NavRetry::Remote(path)) = self.nav_retry.clone() {
+            self.request_remote_list(path, Reselect::Reset, true, cx);
+            return;
+        }
         let path = self.remote_cwd.clone();
-        self.request_remote_list(path, Reselect::KeepName, cx);
+        self.request_remote_list(path, Reselect::KeepName, false, cx);
     }
 
     fn move_remote(&mut self, dir: i32) {
@@ -2220,6 +2276,7 @@ impl Shell {
                         self.reload_local(Reselect::KeepName);
                         if self.connected && self.inflight.is_none() {
                             let path = self.remote_cwd.clone();
+                            self.commit_remote_cwd = false;
                             self.remote_reselect = Reselect::KeepName;
                             self.busy_reason = Some("busy: listing remote".to_string());
                             self.inflight = Some(InFlight::List { path: path.clone() });
@@ -2773,7 +2830,13 @@ impl Shell {
             "." => self.toggle_hide(),
             "s" => self.cycle_sort(),
             "shift-s" => self.toggle_sort_dir(),
-            "r" => self.reload_local(Reselect::KeepName),
+            "r" => {
+                if let Some(NavRetry::Local(path)) = self.nav_retry.clone() {
+                    self.goto_local(PathBuf::from(path));
+                } else {
+                    self.reload_local(Reselect::KeepName);
+                }
+            }
             "h" if vim => self.parent_local(),
             "l" if vim => self.enter_local(),
             "up" | "k" if key != "k" || vim => self.move_selection(-1),
@@ -2920,14 +2983,13 @@ impl Shell {
         let Some(entry) = self.selected_entry() else {
             return;
         };
-        if !entry.is_dir() || entry.path == self.local_cwd || !entry.path.is_dir() {
-            if !entry.is_dir() {
-                self.queue_upload();
+        if entry.is_dir() {
+            if entry.name != "." {
+                self.goto_local(entry.path);
             }
             return;
         }
-        self.local_cwd = entry.path;
-        self.reload_local(Reselect::Reset);
+        self.queue_upload();
     }
 
     fn bookmark_key(&mut self, key: &str) {
@@ -3161,7 +3223,21 @@ impl Shell {
 
     fn load_key_picker(&mut self, cwd: PathBuf, prefer: Option<String>) {
         let prefer = prefer.or_else(|| crate::keys::prefer_name(&self.private_key.value, &cwd));
-        let entries = crate::keys::list_dir(&cwd);
+        let entries = match crate::keys::list_dir(&cwd) {
+            Ok(entries) => entries,
+            Err(_) => {
+                self.status = match self.key_picker.as_ref() {
+                    Some(picker) if picker.cwd != cwd => format!(
+                        "Couldn't open {}. Still in {}.",
+                        cwd.display(),
+                        picker.cwd.display()
+                    ),
+                    Some(picker) => format!("Couldn't open {}.", picker.cwd.display()),
+                    None => format!("Couldn't open {}.", cwd.display()),
+                };
+                return;
+            }
+        };
         let index = prefer
             .as_ref()
             .and_then(|name| entries.iter().position(|entry| entry.name == *name))
@@ -3860,19 +3936,16 @@ impl Shell {
             return;
         }
         self.hide_dotfiles = self.session_hide_dotfiles;
-        let mut jumped = false;
         if !last_local.is_empty() {
             let path = PathBuf::from(&last_local);
-            if path.is_dir() && path != self.local_cwd {
-                self.local_cwd = path;
-                jumped = true;
+            if path != self.local_cwd {
+                self.goto_local(path);
+            } else {
+                self.reload_local(Reselect::KeepName);
             }
-        }
-        self.reload_local(if jumped {
-            Reselect::Reset
         } else {
-            Reselect::KeepName
-        });
+            self.reload_local(Reselect::KeepName);
+        }
         self.push_toast(format!(
             "Settings saved to {}",
             self.app_config_path.display()
@@ -4564,6 +4637,7 @@ impl Shell {
             return;
         }
         let path = self.remote_cwd.clone();
+        self.commit_remote_cwd = false;
         self.remote_reselect = Reselect::KeepName;
         self.busy_reason = Some("busy: listing remote".to_string());
         self.inflight = Some(InFlight::List { path: path.clone() });
@@ -4763,6 +4837,7 @@ impl Shell {
         let parent = session::parent_remote(&remote);
         self.list_ok_status = None;
         self.edit_relist = true;
+        self.commit_remote_cwd = false;
         self.remote_reselect = Reselect::KeepName;
         self.busy_reason = Some("busy: listing remote".to_string());
         self.inflight = Some(InFlight::List {

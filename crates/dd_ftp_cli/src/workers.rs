@@ -388,6 +388,7 @@ pub(crate) fn handle_worker_result(
                     runtime,
                     app.remote_cwd.clone(),
                     SelectPolicy::PreserveName,
+                    false,
                 );
             }
         }

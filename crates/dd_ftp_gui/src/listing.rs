@@ -41,8 +41,9 @@ impl LocalEntry {
 }
 
 /// `.` and `..`, then every directory entry. Dotfiles stay in the list;
-/// the view hides them.
-pub fn list_dir(path: &Path) -> Vec<LocalEntry> {
+/// the view hides them. A denied directory is an error, not a `.` / `..` list.
+pub fn list_dir(path: &Path) -> std::io::Result<Vec<LocalEntry>> {
+    let read = std::fs::read_dir(path)?;
     let current = path.to_path_buf();
     let parent = path
         .parent()
@@ -65,10 +66,7 @@ pub fn list_dir(path: &Path) -> Vec<LocalEntry> {
             modified: None,
         },
     ];
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return out;
-    };
-    for entry in entries.flatten() {
+    for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -87,7 +85,7 @@ pub fn list_dir(path: &Path) -> Vec<LocalEntry> {
             modified,
         });
     }
-    out
+    Ok(out)
 }
 
 pub fn visible(
@@ -312,7 +310,7 @@ mod tests {
         std::fs::write(dir.path().join("alpha.txt"), b"a").unwrap();
         std::fs::write(dir.path().join(".secret"), b"ss").unwrap();
         std::fs::create_dir(dir.path().join("nested")).unwrap();
-        let rows = list_dir(dir.path());
+        let rows = list_dir(dir.path()).expect("list");
         let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names[0], ".");
         assert_eq!(names[1], "..");
@@ -321,5 +319,24 @@ mod tests {
         assert!(names.contains(&"nested"));
         let secret = rows.iter().find(|row| row.name == ".secret").unwrap();
         assert_eq!(secret.size, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_dir_refuses_a_denied_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let denied = dir.path().join("nope");
+        std::fs::create_dir(&denied).unwrap();
+        let mut perms = std::fs::metadata(&denied).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&denied, perms).unwrap();
+        let result = list_dir(&denied);
+        let mut perms = std::fs::metadata(&denied).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&denied, perms).unwrap();
+        if let Err(err) = result {
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
     }
 }

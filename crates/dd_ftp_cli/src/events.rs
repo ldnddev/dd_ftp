@@ -721,28 +721,7 @@ pub(crate) fn handle_key(
             navigate_parent_directory(app, runtime);
         }
         KeyCode::Char('r') => {
-            let local_status = if app.connected && !crate::session::io_busy(runtime) {
-                None
-            } else {
-                Some("Refreshed local listing".to_string())
-            };
-            crate::session::request_local_list(
-                runtime,
-                app.local_cwd.clone(),
-                SelectPolicy::PreserveName,
-                local_status,
-            );
-
-            if app.connected && !crate::session::io_busy(runtime) {
-                runtime.list_ok_status = Some("Refreshed local + remote listing".to_string());
-                runtime.list_err_prefix = "Remote refresh failed".to_string();
-                crate::session::list_remote(
-                    app,
-                    runtime,
-                    app.remote_cwd.clone(),
-                    SelectPolicy::PreserveName,
-                );
-            }
+            refresh_listings(app, runtime);
         }
         KeyCode::Char('b') => {
             reduce(app, Action::SelectNextBookmark);
@@ -815,16 +794,62 @@ pub(crate) fn handle_key(
     Ok(LoopControl::Continue)
 }
 
+fn refresh_listings(app: &mut AppState, runtime: &mut Runtime) {
+    if let Some(retry) = runtime.nav_retry.clone() {
+        match retry {
+            crate::session::NavRetry::Local(path) => {
+                crate::session::request_local_list(
+                    runtime,
+                    path.clone(),
+                    SelectPolicy::Reset,
+                    Some(format!("Local cwd: {path}")),
+                );
+            }
+            crate::session::NavRetry::Remote(path) => {
+                if app.connected && !crate::session::io_busy(runtime) {
+                    runtime.list_ok_status = Some(format!("Remote cwd: {path}"));
+                    runtime.list_err_prefix = "Remote enter failed".to_string();
+                    crate::session::list_remote(app, runtime, path, SelectPolicy::Reset, true);
+                }
+            }
+        }
+        return;
+    }
+
+    let local_status = if app.connected && !crate::session::io_busy(runtime) {
+        None
+    } else {
+        Some("Refreshed local listing".to_string())
+    };
+    crate::session::request_local_list(
+        runtime,
+        app.local_cwd.clone(),
+        SelectPolicy::PreserveName,
+        local_status,
+    );
+
+    if app.connected && !crate::session::io_busy(runtime) {
+        runtime.list_ok_status = Some("Refreshed local + remote listing".to_string());
+        runtime.list_err_prefix = "Remote refresh failed".to_string();
+        crate::session::list_remote(
+            app,
+            runtime,
+            app.remote_cwd.clone(),
+            SelectPolicy::PreserveName,
+            false,
+        );
+    }
+}
+
 pub(crate) fn navigate_local_path(app: &mut AppState, runtime: &mut Runtime, path: String) {
     if path == app.local_cwd {
         return;
     }
-    app.local_cwd = path;
     crate::session::request_local_list(
         runtime,
-        app.local_cwd.clone(),
+        path.clone(),
         SelectPolicy::Reset,
-        Some(format!("Local cwd: {}", app.local_cwd)),
+        Some(format!("Local cwd: {path}")),
     );
 }
 
@@ -839,10 +864,9 @@ pub(crate) fn navigate_remote_path(app: &mut AppState, runtime: &mut Runtime, pa
     if path == app.remote_cwd {
         return;
     }
-    app.remote_cwd = path;
-    runtime.list_ok_status = Some(format!("Remote cwd: {}", app.remote_cwd));
+    runtime.list_ok_status = Some(format!("Remote cwd: {path}"));
     runtime.list_err_prefix = "Remote enter failed".to_string();
-    crate::session::list_remote(app, runtime, app.remote_cwd.clone(), SelectPolicy::Reset);
+    crate::session::list_remote(app, runtime, path, SelectPolicy::Reset, true);
 }
 
 pub(crate) fn navigate_into_directory(app: &mut AppState, runtime: &mut Runtime) {
@@ -850,12 +874,12 @@ pub(crate) fn navigate_into_directory(app: &mut AppState, runtime: &mut Runtime)
         dd_ftp_app::FocusPane::Local => {
             if let Some(entry) = app.selected_local_entry().cloned() {
                 if entry.kind == dd_ftp_core::EntryKind::Directory {
-                    app.local_cwd = entry.path;
+                    let path = entry.path;
                     crate::session::request_local_list(
                         runtime,
-                        app.local_cwd.clone(),
+                        path.clone(),
                         SelectPolicy::Reset,
-                        Some(format!("Local cwd: {}", app.local_cwd)),
+                        Some(format!("Local cwd: {path}")),
                     );
                 }
             }
@@ -878,15 +902,9 @@ pub(crate) fn navigate_into_directory(app: &mut AppState, runtime: &mut Runtime)
                             return;
                         }
                     };
-                    app.remote_cwd = next;
-                    runtime.list_ok_status = Some(format!("Remote cwd: {}", app.remote_cwd));
+                    runtime.list_ok_status = Some(format!("Remote cwd: {next}"));
                     runtime.list_err_prefix = "Remote enter failed".to_string();
-                    crate::session::list_remote(
-                        app,
-                        runtime,
-                        app.remote_cwd.clone(),
-                        SelectPolicy::Reset,
-                    );
+                    crate::session::list_remote(app, runtime, next, SelectPolicy::Reset, true);
                 } else {
                     reduce(
                         app,
@@ -908,12 +926,14 @@ pub(crate) fn navigate_parent_directory(app: &mut AppState, runtime: &mut Runtim
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| app.local_cwd.clone());
 
-            app.local_cwd = parent;
+            if parent == app.local_cwd {
+                return;
+            }
             crate::session::request_local_list(
                 runtime,
-                app.local_cwd.clone(),
+                parent.clone(),
                 SelectPolicy::Reset,
-                Some(format!("Local cwd: {}", app.local_cwd)),
+                Some(format!("Local cwd: {parent}")),
             );
         }
         dd_ftp_app::FocusPane::Remote => {
@@ -925,10 +945,13 @@ pub(crate) fn navigate_parent_directory(app: &mut AppState, runtime: &mut Runtim
                 return;
             }
 
-            app.remote_cwd = crate::paths::parent_remote_path(&app.remote_cwd);
-            runtime.list_ok_status = Some(format!("Remote cwd: {}", app.remote_cwd));
+            let parent = crate::paths::parent_remote_path(&app.remote_cwd);
+            if parent == app.remote_cwd {
+                return;
+            }
+            runtime.list_ok_status = Some(format!("Remote cwd: {parent}"));
             runtime.list_err_prefix = "Remote parent failed".to_string();
-            crate::session::list_remote(app, runtime, app.remote_cwd.clone(), SelectPolicy::Reset);
+            crate::session::list_remote(app, runtime, parent, SelectPolicy::Reset, true);
         }
         dd_ftp_app::FocusPane::Queue => {}
     }
@@ -996,16 +1019,12 @@ fn save_settings(app: &mut AppState, runtime: &mut Runtime) {
             if !crate::session::drain_busy(runtime) {
                 runtime.overwrite_policy = app.default_overwrite_policy;
             }
-            if !last_local.is_empty()
-                && Path::new(&last_local).is_dir()
-                && last_local != app.local_cwd
-            {
-                app.local_cwd = last_local;
+            if !last_local.is_empty() && last_local != app.local_cwd {
                 crate::session::request_local_list(
                     runtime,
-                    app.local_cwd.clone(),
+                    last_local.clone(),
                     SelectPolicy::Reset,
-                    Some(format!("Local cwd: {}", app.local_cwd)),
+                    Some(format!("Local cwd: {last_local}")),
                 );
             }
             reduce(
@@ -1091,7 +1110,16 @@ pub(crate) fn open_delete_prompt(app: &mut AppState, runtime: &mut Runtime) {
 pub(crate) fn open_key_picker(app: &mut AppState) {
     app.qc_flush();
     let start = crate::paths::key_picker_start_dir(app.quick_connect.private_key.as_deref());
-    let entries = crate::paths::local_list(&start);
+    let entries = match crate::paths::local_list(&start) {
+        Ok(entries) => entries,
+        Err(err) => {
+            reduce(
+                app,
+                Action::ShowError(format!("Couldn't open {start}: {err}")),
+            );
+            return;
+        }
+    };
     let prefer =
         crate::paths::key_picker_prefer_name(app.quick_connect.private_key.as_deref(), &start);
     reduce(
@@ -1105,7 +1133,18 @@ pub(crate) fn open_key_picker(app: &mut AppState) {
 }
 
 fn key_picker_load(app: &mut AppState, cwd: String, select: SelectPolicy, prefer: Option<String>) {
-    let entries = crate::paths::local_list(&cwd);
+    let entries = match crate::paths::local_list(&cwd) {
+        Ok(entries) => entries,
+        Err(err) => {
+            let message = if app.show_key_picker && cwd != app.key_picker_cwd {
+                crate::session::couldnt_open(&cwd, &app.key_picker_cwd)
+            } else {
+                format!("Couldn't open {cwd}: {err}")
+            };
+            reduce(app, Action::ShowError(message));
+            return;
+        }
+    };
     reduce(
         app,
         Action::SetKeyPickerEntries {
@@ -1784,12 +1823,13 @@ mod key_picker_io_tests {
         std::fs::create_dir_all(&nested).expect("nested");
         let mut app = AppState::default();
         let (mut runtime, mut rx) = test_runtime();
+        let started = app.local_cwd.clone();
         navigate_local_path(
             &mut app,
             &mut runtime,
             nested.to_string_lossy().into_owned(),
         );
-        assert_eq!(app.local_cwd, nested.to_string_lossy());
+        assert_eq!(app.local_cwd, started);
         assert!(runtime.local_list_pending);
         let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -1797,13 +1837,29 @@ mod key_picker_io_tests {
             .expect("message");
         match msg {
             crate::session::IoMessage::LocalListDone {
-                path, generation, ..
+                path,
+                generation,
+                result,
+                ..
             } => {
                 assert_eq!(Path::new(&path), nested.as_path());
                 assert_eq!(generation, runtime.local_list_gen);
+                crate::session::handle_io_message(
+                    &mut app,
+                    &mut runtime,
+                    crate::session::IoMessage::LocalListDone {
+                        path,
+                        generation,
+                        result,
+                        select: dd_ftp_app::SelectPolicy::Reset,
+                        ok_status: Some(format!("Local cwd: {}", nested.display())),
+                    },
+                );
             }
             _ => panic!("expected LocalListDone"),
         }
+        assert_eq!(app.local_cwd, nested.to_string_lossy());
+        assert!(app.local_entries.iter().any(|entry| entry.name == "."));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1937,7 +1993,7 @@ mod key_picker_io_tests {
         runtime.scan_generation = Some(1);
         assert!(crate::session::drain_busy(&runtime));
         navigate_into_directory(&mut app, &mut runtime);
-        assert_eq!(app.local_cwd, child.to_string_lossy());
+        assert_eq!(app.local_cwd, dir.to_string_lossy());
         assert!(runtime.local_list_pending);
         let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -1952,6 +2008,79 @@ mod key_picker_io_tests {
             }
             _ => panic!("expected LocalListDone"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn denied_local_navigation_keeps_the_directory_and_r_retries_it() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = unique_temp("dd_ftp_nav_denied");
+        std::fs::write(dir.join("stay.txt"), b"stay").expect("stay");
+        let denied = dir.join("nope");
+        std::fs::create_dir(&denied).expect("nope");
+        let mut perms = std::fs::metadata(&denied).expect("meta").permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&denied, perms).expect("chmod");
+
+        let mut app = AppState {
+            local_cwd: dir.to_string_lossy().into_owned(),
+            local_entries: crate::paths::local_list(dir.to_str().expect("utf8")).expect("list"),
+            ..Default::default()
+        };
+        let kept = app.local_entries.len();
+        let (mut runtime, mut rx) = test_runtime();
+        navigate_local_path(
+            &mut app,
+            &mut runtime,
+            denied.to_string_lossy().into_owned(),
+        );
+        assert_eq!(app.local_cwd, dir.to_string_lossy());
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("local list")
+            .expect("message");
+        crate::session::handle_io_message(&mut app, &mut runtime, msg);
+        let mut perms = std::fs::metadata(&denied).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&denied, perms).expect("restore");
+
+        if app.local_cwd != dir.to_string_lossy() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(app.local_entries.len(), kept);
+        assert!(app
+            .local_entries
+            .iter()
+            .any(|entry| entry.name == "stay.txt"));
+        assert_eq!(
+            app.status,
+            format!(
+                "Couldn't open {}. Still in {}.",
+                denied.display(),
+                dir.display()
+            )
+        );
+        assert!(matches!(
+            runtime.nav_retry,
+            Some(crate::session::NavRetry::Local(ref path)) if Path::new(path) == denied.as_path()
+        ));
+
+        super::refresh_listings(&mut app, &mut runtime);
+        let retry = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("retry list")
+            .expect("message");
+        match retry {
+            crate::session::IoMessage::LocalListDone { path, .. } => {
+                assert_eq!(Path::new(&path), denied.as_path());
+            }
+            _ => panic!("expected LocalListDone"),
+        }
+        assert_eq!(app.local_cwd, dir.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

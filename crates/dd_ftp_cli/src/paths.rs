@@ -106,61 +106,61 @@ pub(crate) fn parent_remote_path(path: &str) -> String {
     }
 }
 
-pub(crate) fn local_list(path: &str) -> Vec<FileEntry> {
-    let mut out = Vec::new();
-
+/// List `path`. A denied or missing directory is an error and does not come
+/// back as a `.` / `..` listing.
+pub(crate) fn local_list(path: &str) -> std::io::Result<Vec<FileEntry>> {
     let current_path = if path.is_empty() { "." } else { path };
+    let read = std::fs::read_dir(current_path)?;
     let parent_path = Path::new(current_path)
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| current_path.to_string());
 
-    out.push(FileEntry {
-        name: ".".to_string(),
-        path: current_path.to_string(),
-        kind: dd_ftp_core::EntryKind::Directory,
-        size: 0,
-        modified: None,
-        permissions: None,
-    });
+    let mut out = vec![
+        FileEntry {
+            name: ".".to_string(),
+            path: current_path.to_string(),
+            kind: dd_ftp_core::EntryKind::Directory,
+            size: 0,
+            modified: None,
+            permissions: None,
+        },
+        FileEntry {
+            name: "..".to_string(),
+            path: parent_path,
+            kind: dd_ftp_core::EntryKind::Directory,
+            size: 0,
+            modified: None,
+            permissions: None,
+        },
+    ];
 
-    out.push(FileEntry {
-        name: "..".to_string(),
-        path: parent_path,
-        kind: dd_ftp_core::EntryKind::Directory,
-        size: 0,
-        modified: None,
-        permissions: None,
-    });
+    for entry in read.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            let kind = if meta.is_dir() {
+                dd_ftp_core::EntryKind::Directory
+            } else {
+                dd_ftp_core::EntryKind::File
+            };
 
-    if let Ok(entries) = std::fs::read_dir(current_path) {
-        for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                let kind = if meta.is_dir() {
-                    dd_ftp_core::EntryKind::Directory
-                } else {
-                    dd_ftp_core::EntryKind::File
-                };
+            let modified = meta.modified().ok().map(Into::into);
+            #[cfg(unix)]
+            let permissions = {
+                use std::os::unix::fs::PermissionsExt;
+                Some(format!("{:o}", meta.permissions().mode() & 0o7777))
+            };
+            #[cfg(not(unix))]
+            let permissions = None;
 
-                let modified = meta.modified().ok().map(Into::into);
-                #[cfg(unix)]
-                let permissions = {
-                    use std::os::unix::fs::PermissionsExt;
-                    Some(format!("{:o}", meta.permissions().mode() & 0o7777))
-                };
-                #[cfg(not(unix))]
-                let permissions = None;
-
-                out.push(FileEntry {
-                    name: entry.file_name().to_string_lossy().to_string(),
-                    path: entry.path().to_string_lossy().to_string(),
-                    kind,
-                    size: meta.len(),
-                    modified,
-                    permissions,
-                });
-            }
+            out.push(FileEntry {
+                name: entry.file_name().to_string_lossy().to_string(),
+                path: entry.path().to_string_lossy().to_string(),
+                kind,
+                size: meta.len(),
+                modified,
+                permissions,
+            });
         }
     }
 
@@ -172,7 +172,7 @@ pub(crate) fn local_list(path: &str) -> Vec<FileEntry> {
 
     let mut result = special;
     result.extend(regular);
-    result
+    Ok(result)
 }
 
 pub(crate) fn home_dir() -> String {
@@ -363,7 +363,7 @@ mod path_tests {
         let file = dir.join("hello.txt");
         std::fs::write(&file, b"hello world").expect("write file");
 
-        let entries = local_list(dir.to_str().expect("utf8 path"));
+        let entries = local_list(dir.to_str().expect("utf8 path")).expect("list");
         let hello = entries
             .iter()
             .find(|e| e.name == "hello.txt")
@@ -371,6 +371,27 @@ mod path_tests {
         assert!(hello.size > 0);
         assert!(hello.modified.is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_list_refuses_a_denied_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp("dd_ftp_local_denied");
+        let denied = dir.join("nope");
+        std::fs::create_dir(&denied).expect("denied dir");
+        let mut perms = std::fs::metadata(&denied).expect("meta").permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&denied, perms).expect("chmod");
+        let result = local_list(denied.to_str().expect("utf8"));
+        let mut perms = std::fs::metadata(&denied).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&denied, perms).expect("restore");
+        match result {
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied),
+            Ok(_) => {}
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

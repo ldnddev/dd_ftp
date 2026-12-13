@@ -208,7 +208,7 @@ impl UnifiedFtpSession {
     /// path under the system temp directory.
     pub async fn create_empty_file(&mut self, path: &str) -> Result<()> {
         let stream = self.stream.as_mut().context("not connected")?;
-        cwd_parent(stream, path).await;
+        cwd_parent(stream, path).await?;
         let name = file_name_of(path);
         stream
             .put(&name, &mut tokio::io::empty())
@@ -240,7 +240,7 @@ impl UnifiedFtpSession {
         F: Fn(Uuid, u64, Option<u64>) + Send + Sync + 'static,
     {
         let stream = self.stream.as_mut().context("not connected")?;
-        cwd_to_remote_parent(stream, job).await;
+        cwd_to_remote_parent(stream, job).await?;
 
         let remote_name = remote_name_from_job(job);
         let size = transfer_size(stream, job, &remote_name).await;
@@ -276,7 +276,7 @@ impl UnifiedFtpSession {
         F: Fn(Uuid, u64, Option<u64>) + Send + Sync + 'static,
     {
         let stream = self.stream.as_mut().context("not connected")?;
-        cwd_to_remote_parent(stream, job).await;
+        cwd_to_remote_parent(stream, job).await?;
 
         let remote_name = remote_name_from_job(job);
         let size = transfer_size(stream, job, &remote_name).await;
@@ -377,17 +377,29 @@ impl RemoteSession for UnifiedFtpSession {
     }
 }
 
-async fn cwd_to_remote_parent(stream: &mut async_ftp::FtpStream, job: &TransferJob) {
-    cwd_parent(stream, &job.remote_path).await;
+async fn cwd_to_remote_parent(stream: &mut async_ftp::FtpStream, job: &TransferJob) -> Result<()> {
+    cwd_parent(stream, &job.remote_path).await
 }
 
-async fn cwd_parent(stream: &mut async_ftp::FtpStream, remote_path: &str) {
-    let remote_path = std::path::Path::new(remote_path);
-    if let Some(parent) = remote_path.parent() {
-        if parent.as_os_str() != "" {
-            stream.cwd(parent.to_string_lossy().as_ref()).await.ok();
-        }
+/// Directory a STOR/RETR must enter before using the bare file name.
+/// `None` when the path has no parent to change into (`file`, `/`).
+fn parent_cwd_target(remote_path: &str) -> Option<String> {
+    let parent = std::path::Path::new(remote_path).parent()?;
+    if parent.as_os_str().is_empty() {
+        None
+    } else {
+        Some(parent.to_string_lossy().into_owned())
     }
+}
+
+async fn cwd_parent(stream: &mut async_ftp::FtpStream, remote_path: &str) -> Result<()> {
+    if let Some(parent) = parent_cwd_target(remote_path) {
+        stream
+            .cwd(parent.as_str())
+            .await
+            .with_context(|| format!("FTP cwd failed: {parent}"))?;
+    }
+    Ok(())
 }
 
 fn file_name_of(remote_path: &str) -> String {
@@ -677,6 +689,17 @@ fn naive_utc(year: i32, month: u32, day: u32, hour: u32, min: u32) -> Option<Dat
 mod parse_list_tests {
     use super::*;
     use chrono::{Datelike, Timelike};
+
+    #[test]
+    fn parent_cwd_target_skips_a_bare_name_and_keeps_a_denied_parent() {
+        assert_eq!(
+            super::parent_cwd_target("/Denied/file").as_deref(),
+            Some("/Denied")
+        );
+        assert_eq!(super::parent_cwd_target("/file").as_deref(), Some("/"));
+        assert_eq!(super::parent_cwd_target("file"), None);
+        assert_eq!(super::parent_cwd_target("/"), None);
+    }
 
     #[test]
     fn parse_list_entries_drops_names_with_control_characters() {

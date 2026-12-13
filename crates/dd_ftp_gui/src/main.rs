@@ -39,6 +39,10 @@ fn main() {
                         window.focus(&shell.focus_handle(cx), cx);
                         shell
                     });
+                    window.on_window_should_close(cx, {
+                        let view = view.clone();
+                        move |_window, cx| view.update(cx, |shell, _cx| shell.window_should_close())
+                    });
                     cx.new(|cx| Root::new(view, window, cx))
                 })
                 .expect("open window");

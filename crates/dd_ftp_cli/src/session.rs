@@ -418,6 +418,32 @@ pub(crate) fn io_busy(runtime: &Runtime) -> bool {
     runtime.in_flight.is_some()
 }
 
+pub(crate) struct WorkCounts {
+    pub pending: usize,
+    pub scanning: usize,
+    pub active: usize,
+}
+
+impl WorkCounts {
+    pub(crate) fn any(&self) -> bool {
+        self.pending > 0 || self.scanning > 0 || self.active > 0
+    }
+}
+
+/// Pending queue rows, a folder scan that has not become jobs yet, and active jobs.
+pub(crate) fn work_counts(app: &AppState, runtime: &Runtime) -> WorkCounts {
+    let active = app.queue.active.len().max(app.worker_active_count);
+    let scanning = runtime.pending_scan.len()
+        + usize::from(runtime.scan_generation.is_some())
+        + usize::from(runtime.drain_list)
+        + usize::from(runtime.drain_mkdir);
+    WorkCounts {
+        pending: app.queue.pending.len(),
+        scanning,
+        active,
+    }
+}
+
 pub(crate) fn drain_busy(runtime: &Runtime) -> bool {
     !runtime.pending_scan.is_empty()
         || runtime.scan_generation.is_some()
@@ -1026,12 +1052,17 @@ pub(crate) fn connect_off_thread(app: &mut AppState, runtime: &mut Runtime, info
             .as_ref()
             .map(dd_ftp_core::live_connection_label)
             .unwrap_or_else(|| "the current session".to_string());
-        reduce(
-            app,
-            Action::SetStatus(format!(
-                "Replace {live}? The current session stays until the new listing succeeds."
-            )),
-        );
+        let counts = work_counts(app, runtime);
+        let question = if counts.any() {
+            format!(
+                "Replace {live}? {} pending, {} scanning, {} active. The current session stays until the new listing succeeds. y confirm | n cancel",
+                counts.pending, counts.scanning, counts.active
+            )
+        } else {
+            format!("Replace {live}? The current session stays until the new listing succeeds.")
+        };
+        app.prompt_target = Some(question.clone());
+        reduce(app, Action::SetStatus(question));
         return;
     }
     start_connect_attempt(app, runtime, info, false);
@@ -1207,8 +1238,16 @@ pub(crate) fn queue_upload_selected(app: &mut AppState, runtime: &mut Runtime) {
         return;
     }
 
+    let note = dd_ftp_app::action_sentence("Uploading", &app.action_plan_for(FocusPane::Local));
     let entries = pane_entries_for_action(app, FocusPane::Local);
-    enqueue_selected(app, runtime, entries, TransferDirection::Upload, false);
+    enqueue_selected(
+        app,
+        runtime,
+        entries,
+        TransferDirection::Upload,
+        false,
+        Some(note),
+    );
 }
 
 pub(crate) fn queue_download_selected(app: &mut AppState, runtime: &mut Runtime) {
@@ -1217,8 +1256,16 @@ pub(crate) fn queue_download_selected(app: &mut AppState, runtime: &mut Runtime)
         return;
     }
 
+    let note = dd_ftp_app::action_sentence("Downloading", &app.action_plan_for(FocusPane::Remote));
     let entries = pane_entries_for_action(app, FocusPane::Remote);
-    enqueue_selected(app, runtime, entries, TransferDirection::Download, false);
+    enqueue_selected(
+        app,
+        runtime,
+        entries,
+        TransferDirection::Download,
+        false,
+        Some(note),
+    );
 }
 
 pub(crate) fn queue_move_selected(app: &mut AppState, runtime: &mut Runtime) {
@@ -1228,12 +1275,30 @@ pub(crate) fn queue_move_selected(app: &mut AppState, runtime: &mut Runtime) {
     }
     match app.focus {
         FocusPane::Local => {
+            let note =
+                dd_ftp_app::action_sentence("Moving", &app.action_plan_for(FocusPane::Local));
             let entries = pane_entries_for_action(app, FocusPane::Local);
-            enqueue_selected(app, runtime, entries, TransferDirection::Upload, true);
+            enqueue_selected(
+                app,
+                runtime,
+                entries,
+                TransferDirection::Upload,
+                true,
+                Some(note),
+            );
         }
         FocusPane::Remote => {
+            let note =
+                dd_ftp_app::action_sentence("Moving", &app.action_plan_for(FocusPane::Remote));
             let entries = pane_entries_for_action(app, FocusPane::Remote);
-            enqueue_selected(app, runtime, entries, TransferDirection::Download, true);
+            enqueue_selected(
+                app,
+                runtime,
+                entries,
+                TransferDirection::Download,
+                true,
+                Some(note),
+            );
         }
         FocusPane::Queue => {}
     }
@@ -1506,11 +1571,19 @@ fn enqueue_selected(
     mut entries: Vec<FileEntry>,
     direction: TransferDirection,
     delete_source: bool,
+    note: Option<String>,
 ) {
     match entries.len() {
         0 => {}
-        1 => enqueue_entry(app, runtime, entries.remove(0), direction, delete_source),
-        _ => enqueue_entries(app, runtime, entries, direction, delete_source),
+        1 => enqueue_entry(
+            app,
+            runtime,
+            entries.remove(0),
+            direction,
+            delete_source,
+            note,
+        ),
+        _ => enqueue_entries(app, runtime, entries, direction, delete_source, note),
     }
 }
 
@@ -1520,8 +1593,9 @@ pub(crate) fn enqueue_entry(
     entry: FileEntry,
     direction: TransferDirection,
     delete_source: bool,
+    note: Option<String>,
 ) {
-    enqueue_entries(app, runtime, vec![entry], direction, delete_source);
+    enqueue_entries(app, runtime, vec![entry], direction, delete_source, note);
 }
 
 fn pending_from_entry(
@@ -1560,6 +1634,7 @@ pub(crate) fn enqueue_entries(
     entries: Vec<FileEntry>,
     direction: TransferDirection,
     delete_source: bool,
+    note: Option<String>,
 ) {
     if drain_busy(runtime) || io_busy(runtime) {
         reduce(app, Action::SetStatus(busy_status(runtime)));
@@ -1607,6 +1682,11 @@ pub(crate) fn enqueue_entries(
         return;
     }
     drain_scan_next(app, runtime);
+    if let Some(note) = note {
+        if !note.is_empty() {
+            reduce(app, Action::SetStatus(note));
+        }
+    }
 }
 
 pub(crate) fn apply_scan_item(
@@ -3285,6 +3365,7 @@ mod scan_tests {
             vec![file, dir],
             TransferDirection::Upload,
             false,
+            None,
         );
         assert!(
             runtime.pending_scan.is_empty(),
@@ -3586,6 +3667,7 @@ mod scan_tests {
             vec![file],
             TransferDirection::Upload,
             false,
+            None,
         );
         assert!(runtime.pending_scan.is_empty());
         assert_eq!(app.status, "busy: scanning folder");

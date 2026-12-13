@@ -141,6 +141,8 @@ pub enum ChoicePromptKind {
     CreateReplace,
     /// A new connection was requested while one is already live.
     ReplaceSession,
+    /// Disconnect was requested while pending, scanning, or active work exists.
+    ConfirmDisconnect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -762,31 +764,47 @@ impl AppState {
             .count()
     }
 
-    /// Marked live rows for transfer/delete/move. If no current listing path is
-    /// marked, fall back to the focused row (stale marks after rename/delete/refresh).
-    pub fn entries_for_action(&self, pane: FocusPane) -> Vec<&FileEntry> {
-        let (entries, marks, selected) = match pane {
+    /// Visible marks, or the focused visible row when none of those marks show.
+    /// Marks the filter hid are named on [`action_plan_for`] and are not targets.
+    pub fn action_plan_for(&self, pane: FocusPane) -> crate::ActionPlan {
+        let (entries, visible, marks, focused) = match pane {
             FocusPane::Local => (
                 &self.local_entries,
+                self.visible_local(),
                 &self.marked_local,
                 self.selected_local_entry(),
             ),
             FocusPane::Remote => (
                 &self.remote_entries,
+                self.visible_remote(),
                 &self.marked_remote,
                 self.selected_remote_entry(),
             ),
+            FocusPane::Queue => return crate::ActionPlan::default(),
+        };
+        let all: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.name.as_str()))
+            .collect();
+        let shown: Vec<(&str, &str)> = visible
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.name.as_str()))
+            .collect();
+        let focused = focused.map(|entry| (entry.path.as_str(), entry.name.as_str()));
+        crate::action_plan(&all, &shown, marks, focused)
+    }
+
+    pub fn entries_for_action(&self, pane: FocusPane) -> Vec<&FileEntry> {
+        let entries = match pane {
+            FocusPane::Local => &self.local_entries,
+            FocusPane::Remote => &self.remote_entries,
             FocusPane::Queue => return Vec::new(),
         };
-        let live: Vec<&FileEntry> = entries
+        let plan = self.action_plan_for(pane);
+        plan.targets
             .iter()
-            .filter(|e| marks.contains(&e.path) && !is_dot_or_dotdot(&e.name))
-            .collect();
-        if live.is_empty() {
-            selected.into_iter().collect()
-        } else {
-            live
-        }
+            .filter_map(|path| entries.iter().find(|entry| &entry.path == path))
+            .collect()
     }
 
     pub fn entries_for_transfer(&self, pane: FocusPane) -> Vec<&FileEntry> {
@@ -1046,6 +1064,30 @@ mod visible_tests {
             .map(|e| e.name.as_str())
             .collect();
         assert_eq!(names, vec!["a"]);
+    }
+
+    #[test]
+    fn filtered_mark_is_not_a_transfer_target() {
+        let s = AppState {
+            local_entries: vec![fe("a"), fe("b")],
+            filter_pattern: "b".into(),
+            selected_local: 0,
+            focus: FocusPane::Local,
+            marked_local: {
+                let mut marks = std::collections::HashSet::new();
+                marks.insert("a".to_string());
+                marks
+            },
+            ..Default::default()
+        };
+        let names: Vec<&str> = s
+            .entries_for_action(FocusPane::Local)
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["b"]);
+        let plan = s.action_plan_for(FocusPane::Local);
+        assert_eq!(plan.hidden_names, vec!["a".to_string()]);
     }
 
     #[test]

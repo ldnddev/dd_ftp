@@ -1,9 +1,10 @@
 use std::time::Duration;
 
 use dd_ftp_app::{
-    cell_width, fit_cells, format_size, is_dot_or_dotdot, is_public_key_name, AppState,
-    ChoicePromptKind, FocusPane, PromptKind, QuickConnectField, SettingsField, TextPromptKind,
-    ToastLevel, SETTINGS_HELP, SETTINGS_LAST, SETTINGS_SESSION, SETTINGS_THEMES,
+    cell_width, filter_indicator, fit_cells, format_modified, format_size, is_dot_or_dotdot,
+    is_public_key_name, queue_job_text, transfer_arrow, AppState, ChoicePromptKind, FocusPane,
+    PromptKind, QuickConnectField, SettingsField, TextPromptKind, ToastLevel, SETTINGS_HELP,
+    SETTINGS_LAST, SETTINGS_SESSION, SETTINGS_THEMES,
 };
 use dd_ftp_core::{live_connection_label, Protocol, TransferJob, TransferStatus};
 use dd_ftp_transfer::TransferQueue;
@@ -110,7 +111,8 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
     // when focused. With jobs the panel grows by one row each, capped at 8,
     // or 12 while the queue pane is focused.
     let queue_height = queue_panel_height(app.visible_queue().len(), app.focus == FocusPane::Queue);
-    let filter_height = if app.show_filter { 1 } else { 0 };
+    let filter_bar = app.show_filter || !app.filter_pattern.is_empty();
+    let filter_height = if filter_bar { 1 } else { 0 };
 
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -123,29 +125,18 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
         ])
         .split(frame.area());
 
-    if app.show_filter {
-        let filter_bg = if app.show_filter {
-            t.modal_background
-        } else {
-            t.base_background
+    if filter_bar {
+        let matches = match app.filter_count_pane() {
+            FocusPane::Remote => app.visible_remote().len(),
+            _ => app.visible_local().len(),
         };
-        let (visible, total) = match app.filter_count_pane() {
-            FocusPane::Remote => (app.visible_remote().len(), app.remote_entries.len()),
-            _ => (app.visible_local().len(), app.local_entries.len()),
-        };
-        let count = format!("  ({visible}/{total})");
-        let filter = Paragraph::new(Line::from(vec![
-            Span::styled(" Filter: ", Style::default().fg(t.text_labels)),
-            Span::styled(&app.filter_pattern, Style::default().fg(t.input_text_focus)),
-            Span::styled(
-                "█",
-                Style::default()
-                    .fg(t.cursor)
-                    .add_modifier(Modifier::RAPID_BLINK),
-            ),
-            Span::styled(count, Style::default().fg(t.text_secondary)),
-        ]))
-        .style(Style::default().bg(filter_bg));
+        let caret = if app.show_filter { Some('█') } else { None };
+        let label = filter_indicator(&app.filter_pattern, caret, matches);
+        let filter = Paragraph::new(Line::from(Span::styled(
+            label,
+            Style::default().fg(t.input_text_focus),
+        )))
+        .style(Style::default().bg(t.modal_background));
         frame.render_widget(filter, vertical[1]);
     }
 
@@ -618,8 +609,14 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
         render_settings(frame, app, map, &t);
     }
 
-    if app.show_quick_connect {
-        let area = centered_rect(80, 75, frame.area());
+    if app.show_quick_connect && frame.area().height < 20 {
+        render_quick_connect_stacked(frame, app, map, &t);
+    } else if app.show_quick_connect {
+        let area = center_box(
+            frame.area(),
+            frame.area().width.clamp(1, 80),
+            18.min(frame.area().height).max(1),
+        );
         frame.render_widget(Clear, area);
         frame.render_widget(
             Block::default().style(Style::default().bg(t.modal_background)),
@@ -693,7 +690,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(8),
-                Constraint::Length(3),
+                Constraint::Length(2),
             ])
             .split(inner);
 
@@ -1040,20 +1037,33 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
     if app.show_prompt {
         match app.prompt_kind {
             Some(PromptKind::Choice(kind)) => {
-                let area = centered_rect(70, 32, frame.area());
-                frame.render_widget(Clear, area);
-                frame.render_widget(
-                    Block::default().style(Style::default().bg(t.modal_background)),
-                    area,
-                );
-
                 let target = app.prompt_target.as_deref().unwrap_or("");
                 let (title, lines) = match kind {
                     ChoicePromptKind::ConfirmQuit => (
                         " Quit ",
                         vec![
                             Line::from(vec![Span::styled(
-                                "Quit anyway? Active transfers will be interrupted (y/n)",
+                                app.prompt_target.clone().unwrap_or_else(|| {
+                                    "Quit? 0 pending, 0 scanning, 0 active. y confirm | n cancel"
+                                        .to_string()
+                                }),
+                                Style::default().fg(t.modal_labels),
+                            )]),
+                            Line::from(""),
+                            Line::from(vec![Span::styled(
+                                "y confirm | n / Esc cancel",
+                                Style::default().fg(t.warning),
+                            )]),
+                        ],
+                    ),
+                    ChoicePromptKind::ConfirmDisconnect => (
+                        " Disconnect ",
+                        vec![
+                            Line::from(vec![Span::styled(
+                                app.prompt_target.clone().unwrap_or_else(|| {
+                                    "Disconnect? 0 pending, 0 scanning, 0 active. y confirm | n cancel"
+                                        .to_string()
+                                }),
                                 Style::default().fg(t.modal_labels),
                             )]),
                             Line::from(""),
@@ -1097,10 +1107,36 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
                         let remote = ow.map(|o| o.current.remote_path.as_str()).unwrap_or("");
                         let dest_newer = ow.is_some_and(|o| o.current.dest_is_newer());
                         let remaining = ow.map(|o| o.remaining.len()).unwrap_or(0);
+                        let upload = ow.is_none_or(|o| {
+                            o.current.direction == dd_ftp_core::TransferDirection::Upload
+                        });
+                        let (source, destination) = if upload {
+                            (local, remote)
+                        } else {
+                            (remote, local)
+                        };
+                        let source_size = ow.and_then(|o| o.current.size_bytes);
+                        let source_time = ow.and_then(|o| o.current.source_modified);
+                        let dest_time = ow.and_then(|o| o.current.dest_modified);
                         let header = if dest_newer {
                             "Destination exists and is newer"
                         } else {
                             "Destination exists"
+                        };
+                        let fact = |role: &str,
+                                    path: &str,
+                                    size: Option<u64>,
+                                    when: Option<chrono::DateTime<chrono::Utc>>| {
+                            let size = size
+                                .map(format_size)
+                                .unwrap_or_else(|| "size unknown".to_string());
+                            let when = format_modified(when);
+                            let when = if when.is_empty() {
+                                "time unknown".to_string()
+                            } else {
+                                when
+                            };
+                            format!("{role}: {path}  {size}  {when}")
                         };
                         (
                             " Overwrite ",
@@ -1114,15 +1150,15 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
                                     }),
                                 )]),
                                 Line::from(vec![Span::styled(
-                                    format!("local: {local}"),
+                                    fact("source", source, source_size, source_time),
                                     Style::default().fg(t.modal_text),
                                 )]),
                                 Line::from(vec![Span::styled(
-                                    format!("remote: {remote}"),
+                                    fact("destination", destination, None, dest_time),
                                     Style::default().fg(t.modal_text),
                                 )]),
                                 Line::from(vec![Span::styled(
-                                    format!("{remaining} more in queue"),
+                                    format!("{remaining} more in this batch"),
                                     Style::default().fg(t.text_secondary),
                                 )]),
                                 Line::from(""),
@@ -1131,7 +1167,15 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
                                     Style::default().fg(t.warning),
                                 )]),
                                 Line::from(vec![Span::styled(
-                                    "a overwrite-all  n skip-all  A overwrite-newer  N skip-newer  t rename-newer  Esc abort",
+                                    "a overwrite-all  n skip-all",
+                                    Style::default().fg(t.warning),
+                                )]),
+                                Line::from(vec![Span::styled(
+                                    "A overwrite-newer  N skip-newer  t rename-newer",
+                                    Style::default().fg(t.warning),
+                                )]),
+                                Line::from(vec![Span::styled(
+                                    "Esc abort",
                                     Style::default().fg(t.warning),
                                 )]),
                             ],
@@ -1231,13 +1275,16 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
                             .as_ref()
                             .map(live_connection_label)
                             .unwrap_or_else(|| "the current session".to_string());
+                        let question = app.prompt_target.clone().unwrap_or_else(|| {
+                            format!(
+                                "Replace {live}? The current session stays until the new listing succeeds."
+                            )
+                        });
                         (
                             " Replace session ",
                             vec![
                                 Line::from(vec![Span::styled(
-                                    format!(
-                                        "Replace {live}? The current session stays until the new listing succeeds."
-                                    ),
+                                    question,
                                     Style::default().fg(t.modal_labels),
                                 )]),
                                 Line::from(""),
@@ -1291,9 +1338,24 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
                     }
                 };
 
+                let frame_area = frame.area();
+                let inner_width = frame_area.width.saturating_sub(4).max(1) as usize;
+                let lines = fit_dialog_lines(lines, inner_width);
+                let height = (lines.len() as u16)
+                    .saturating_add(2)
+                    .min(frame_area.height)
+                    .max(3);
+                let width = frame_area.width.clamp(1, 76);
+                let area = center_box(frame_area, width, height);
+                let room = area.height.saturating_sub(2) as usize;
+                let lines = tail_lines(lines, room);
+                frame.render_widget(Clear, area);
+                frame.render_widget(
+                    Block::default().style(Style::default().bg(t.modal_background)),
+                    area,
+                );
                 let modal = Paragraph::new(lines)
                     .style(Style::default().bg(t.modal_background).fg(t.modal_text))
-                    .wrap(Wrap { trim: true })
                     .block(
                         Block::default()
                             .title(Line::from(vec![Span::styled(
@@ -1453,43 +1515,16 @@ fn format_eta(d: Duration) -> String {
 }
 
 fn format_job_summary(job: &TransferJob, queue: &TransferQueue) -> String {
-    let direction = match job.direction {
-        dd_ftp_core::TransferDirection::Upload => "up",
-        dd_ftp_core::TransferDirection::Download => "down",
-    };
-
-    let progress = format_progress(job);
-
-    let local = shorten_middle(&job.local_path, 22);
-    let remote = shorten_middle(&job.remote_path, 22);
-
+    let (source, dest) = transfer_arrow(job);
+    let source = shorten_middle(&source, 22);
+    let dest = shorten_middle(&dest, 22);
     let speed_eta = match queue.speed_and_eta(job.id) {
         Some((speed, Some(eta))) if speed > 0.0 && job.size_bytes.is_some() => {
             format!("{} ETA {}", format_speed(speed), format_eta(eta))
         }
         _ => "ETA --:--".to_string(),
     };
-
-    format!(
-        "{} {} -> {} [{}] {} r{}",
-        direction, local, remote, progress, speed_eta, job.retries
-    )
-}
-
-fn format_progress(job: &TransferJob) -> String {
-    if let Some(size) = job.size_bytes {
-        if size > 0 {
-            let pct = ((job.transferred_bytes as f64 / size as f64) * 100.0).clamp(0.0, 100.0);
-            let bars_total = 8usize;
-            let filled = ((pct / 100.0) * bars_total as f64).round() as usize;
-            let empty = bars_total.saturating_sub(filled);
-            format!("{}{} {:>3.0}%", "#".repeat(filled), "-".repeat(empty), pct)
-        } else {
-            "-------- 0%".to_string()
-        }
-    } else {
-        format!("{}B", job.transferred_bytes)
-    }
+    queue_job_text(job, &source, &dest, &speed_eta)
 }
 
 fn inner_list_rect(area: Rect) -> Rect {
@@ -1817,7 +1852,11 @@ fn render_settings(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap, t
     if frame_area.height < 4 || frame_area.width == 0 {
         return;
     }
-    let width = (frame_area.width / 2).max(1).min(frame_area.width);
+    let width = if frame_area.width < 100 {
+        frame_area.width
+    } else {
+        (frame_area.width / 2).max(1).min(frame_area.width)
+    };
     let height = frame_area.height - 4;
     if height == 0 {
         return;
@@ -1909,21 +1948,51 @@ fn render_settings(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap, t
     }
 
     let page_kind = app.settings_page;
+    let mut pinned_action: Vec<Line<'static>> = Vec::new();
     let (lines, selected, marks) = if page_kind == SETTINGS_HELP {
         (help_lines(t, content.width as usize), None, None)
     } else if page_kind == SETTINGS_SESSION {
-        let (lines, marks) = session_lines(app, t);
+        let (lines, marks, action) = session_lines(app, t, content.width as usize);
+        let warning = Style::default().fg(t.warning);
+        pinned_action = wrap_plain(&action, content.width as usize)
+            .into_iter()
+            .map(|text| Line::from(Span::styled(text, warning)))
+            .collect();
         let selected = marks.selected;
         (lines, Some(selected), Some(marks))
     } else {
         let (lines, selected) = theme_lines(app, t, content.width as usize);
         (lines, selected, None)
     };
+    let footer_h = if pinned_action.is_empty() {
+        0
+    } else {
+        (pinned_action.len() as u16).min(content.height)
+    };
+    let body = Rect {
+        x: content.x,
+        y: content.y,
+        width: content.width,
+        height: content.height.saturating_sub(footer_h),
+    };
     let line_count = lines.len();
     map.help_line_count = line_count;
-    paint_settings_lines(frame, app, content, lines, selected, t);
+    paint_settings_lines(frame, app, body, lines, selected, t);
+    if footer_h > 0 {
+        let footer = Rect {
+            x: content.x,
+            y: content.y.saturating_add(body.height),
+            width: content.width,
+            height: footer_h,
+        };
+        frame.render_widget(
+            Paragraph::new(pinned_action)
+                .style(Style::default().fg(t.warning).bg(t.modal_background)),
+            footer,
+        );
+    }
     if let Some(marks) = marks {
-        record_session_hits(map, content, app.help_scroll, &marks);
+        record_session_hits(map, body, app.help_scroll, &marks);
     }
     render_scrollbar(
         frame,
@@ -2177,7 +2246,11 @@ fn theme_lines(app: &AppState, t: &Theme, width: usize) -> (Vec<Line<'static>>, 
     (lines, selected_line)
 }
 
-fn session_lines(app: &AppState, t: &Theme) -> (Vec<Line<'static>>, SessionMarks) {
+fn session_lines(
+    app: &AppState,
+    t: &Theme,
+    width: usize,
+) -> (Vec<Line<'static>>, SessionMarks, String) {
     let env_override = std::env::var("VISUAL")
         .ok()
         .or_else(|| std::env::var("EDITOR").ok())
@@ -2198,17 +2271,26 @@ fn session_lines(app: &AppState, t: &Theme) -> (Vec<Line<'static>>, SessionMarks
             Style::default().fg(t.modal_text)
         }
     };
-    let cycle_line = |field: SettingsField, label: &str, value: &str| -> Line<'static> {
-        let mark = if app.settings_field == field {
-            ">"
-        } else {
-            " "
+    let cycle_line =
+        |lines: &mut Vec<Line<'static>>, field: SettingsField, label: &str, value: &str| -> usize {
+            let mark = if app.settings_field == field {
+                ">"
+            } else {
+                " "
+            };
+            let wide = format!("{mark} {label:<16} {value}");
+            let index = lines.len();
+            if width == 0 || wide.chars().count() <= width {
+                lines.push(Line::from(Span::styled(wide, row(field))));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("{mark} {label}"),
+                    row(field),
+                )));
+                lines.push(Line::from(Span::styled(format!("  {value}"), row(field))));
+            }
+            index
         };
-        Line::from(Span::styled(
-            format!("{mark} {label:<16} {value}"),
-            row(field),
-        ))
-    };
     let mut editor_spans = vec![Span::styled(
         if app.settings_field == SettingsField::Editor {
             "> "
@@ -2258,26 +2340,25 @@ fn session_lines(app: &AppState, t: &Theme) -> (Vec<Line<'static>>, SessionMarks
         lines.push(Line::from(""));
     }
     lines.push(Line::from(""));
-    let workers = lines.len();
-    lines.push(cycle_line(
+    let workers = cycle_line(
+        &mut lines,
         SettingsField::Workers,
         "Workers",
         &app.settings_workers.to_string(),
-    ));
-    let hide_line = lines.len();
-    lines.push(cycle_line(
+    );
+    let hide_line = cycle_line(
+        &mut lines,
         SettingsField::HideDotfiles,
         "Hide dotfiles",
         hide,
-    ));
-    let overwrite = lines.len();
-    lines.push(cycle_line(
+    );
+    let overwrite = cycle_line(
+        &mut lines,
         SettingsField::Overwrite,
         "Overwrite",
         app.settings_overwrite.settings_label(),
-    ));
-    let auto_line = lines.len();
-    lines.push(cycle_line(SettingsField::AutoConnect, "Auto-connect", auto));
+    );
+    let auto_line = cycle_line(&mut lines, SettingsField::AutoConnect, "Auto-connect", auto);
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "Last local path (restored at launch)",
@@ -2291,10 +2372,7 @@ fn session_lines(app: &AppState, t: &Theme) -> (Vec<Line<'static>>, SessionMarks
         Style::default().fg(t.text_secondary),
     )));
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Tab cycle | Left/Right/Space change | Enter save | Esc cancel",
-        Style::default().fg(t.warning),
-    )));
+    let action = "Tab cycle | Left/Right/Space change | Enter save | Esc cancel".to_string();
     let selected = match app.settings_field {
         SettingsField::Editor => editor,
         SettingsField::Workers => workers,
@@ -2314,6 +2392,7 @@ fn session_lines(app: &AppState, t: &Theme) -> (Vec<Line<'static>>, SessionMarks
             last_local,
             selected,
         },
+        action,
     )
 }
 
@@ -2422,6 +2501,281 @@ fn push_wrapped(lines: &mut Vec<Line<'static>>, text: &str, width: usize, style:
         while start < chars.len() && chars[start].is_whitespace() {
             start += 1;
         }
+    }
+}
+
+fn center_box(frame: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(frame.width).max(1);
+    let height = height.min(frame.height).max(1);
+    Rect {
+        x: frame.x + frame.width.saturating_sub(width) / 2,
+        y: frame.y + frame.height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
+}
+
+fn wrap_plain(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current = word.to_string();
+            continue;
+        }
+        if current.chars().count() + 1 + word.chars().count() <= width {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current = word.to_string();
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn fit_dialog_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    let mut fitted = Vec::new();
+    for line in lines {
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        let style = line
+            .spans
+            .first()
+            .map(|span| span.style)
+            .unwrap_or_default();
+        if text.chars().count() <= width.max(1) {
+            fitted.push(line);
+        } else {
+            for piece in wrap_plain(&text, width) {
+                fitted.push(Line::from(Span::styled(piece, style)));
+            }
+        }
+    }
+    fitted
+}
+
+fn tail_lines(mut lines: Vec<Line<'static>>, room: usize) -> Vec<Line<'static>> {
+    if room == 0 || lines.len() <= room {
+        return lines;
+    }
+    lines.split_off(lines.len() - room)
+}
+
+fn qc_field_id(field: QuickConnectField) -> Option<FieldId> {
+    match field {
+        QuickConnectField::Name => Some(FieldId::QcName),
+        QuickConnectField::Host => Some(FieldId::QcHost),
+        QuickConnectField::Port => Some(FieldId::QcPort),
+        QuickConnectField::Username => Some(FieldId::QcUsername),
+        QuickConnectField::Password => Some(FieldId::QcPassword),
+        QuickConnectField::Path => Some(FieldId::QcPath),
+        QuickConnectField::PrivateKey => Some(FieldId::QcPrivateKey),
+        QuickConnectField::Protocol => None,
+    }
+}
+
+/// One line per field so a short terminal still shows the value and the actions.
+fn render_quick_connect_stacked(
+    frame: &mut Frame,
+    app: &mut AppState,
+    map: &mut LayoutMap,
+    t: &Theme,
+) {
+    let frame_area = frame.area();
+    let height = 12.min(frame_area.height).max(1);
+    let width = frame_area.width.clamp(1, 72);
+    let area = center_box(frame_area, width, height);
+    frame.render_widget(Clear, area);
+    let outer = Block::default()
+        .title(Line::from(Span::styled(
+            " Connection ",
+            Style::default()
+                .fg(t.modal_labels)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.border_active))
+        .style(Style::default().bg(t.modal_background).fg(t.modal_text));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let protocol = match app.quick_connect.protocol {
+        Protocol::Sftp => "SFTP",
+        Protocol::Ftp => "FTP",
+        Protocol::Ftps => "FTPS",
+    };
+    let password_mask = app
+        .quick_connect
+        .password
+        .as_ref()
+        .map(|password| "*".repeat(password.len()))
+        .unwrap_or_default();
+    let private_key = app.quick_connect.private_key.clone().unwrap_or_default();
+    let fields = [
+        (
+            QuickConnectField::Name,
+            "Name",
+            app.quick_connect.name.clone(),
+        ),
+        (
+            QuickConnectField::Host,
+            "Host",
+            app.quick_connect.host.clone(),
+        ),
+        (
+            QuickConnectField::Port,
+            "Port",
+            app.quick_connect.port.to_string(),
+        ),
+        (
+            QuickConnectField::Username,
+            "User",
+            app.quick_connect.username.clone(),
+        ),
+        (QuickConnectField::Password, "Pass", password_mask),
+        (QuickConnectField::PrivateKey, "Key", private_key),
+        (
+            QuickConnectField::Protocol,
+            "Protocol",
+            protocol.to_string(),
+        ),
+        (
+            QuickConnectField::Path,
+            "Path",
+            app.quick_connect.initial_path.clone(),
+        ),
+    ];
+
+    frame.render_widget(
+        Paragraph::new("Quick Connect")
+            .style(Style::default().fg(t.modal_labels).bg(t.modal_background)),
+        Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: 1,
+        },
+    );
+
+    let action_h = u16::from(inner.height >= 2);
+    let field_room = inner.height.saturating_sub(1 + action_h) as usize;
+    let focus_index = fields
+        .iter()
+        .position(|(field, _, _)| *field == app.quick_connect_field)
+        .unwrap_or(0);
+    let start = if fields.len() <= field_room {
+        0
+    } else {
+        let max_start = fields.len() - field_room;
+        focus_index.saturating_sub(field_room / 2).min(max_start)
+    };
+    for (offset, (field, label, value)) in fields.iter().enumerate().skip(start).take(field_room) {
+        let row = Rect {
+            x: inner.x,
+            y: inner.y + 1 + (offset - start) as u16,
+            width: inner.width,
+            height: 1,
+        };
+        let focused = *field == app.quick_connect_field;
+        let text_color = if focused {
+            t.input_text_focus
+        } else {
+            t.input_text_default
+        };
+        let label_style = Style::default().fg(t.text_labels_active);
+        let line = if focused && *field != QuickConnectField::Protocol {
+            let mut spans = vec![Span::styled(format!("{label}  "), label_style)];
+            spans.extend(render_field_line(
+                &app.qc_field,
+                *field == QuickConnectField::Password,
+                t,
+            ));
+            Line::from(spans)
+        } else if focused {
+            Line::from(Span::styled(
+                format!("{label}  {value}█"),
+                Style::default().fg(text_color),
+            ))
+        } else {
+            Line::from(Span::styled(
+                format!("{label}  {value}"),
+                Style::default().fg(text_color),
+            ))
+        };
+        let browse_w = if *field == QuickConnectField::PrivateKey && row.width > 12 {
+            8
+        } else {
+            0
+        };
+        let text_area = Rect {
+            x: row.x,
+            y: row.y,
+            width: row.width.saturating_sub(browse_w),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(t.modal_background)),
+            text_area,
+        );
+        if browse_w > 0 {
+            let browse = Rect {
+                x: row.x + text_area.width,
+                y: row.y,
+                width: browse_w,
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new("Browse")
+                    .style(Style::default().fg(t.modal_text).bg(t.modal_background)),
+                browse,
+            );
+            if !app.show_key_picker {
+                map.controls.push(ControlRegion {
+                    id: ControlId::QcBrowseKey,
+                    area: browse,
+                });
+            }
+        }
+        if !app.show_key_picker {
+            if *field == QuickConnectField::Protocol {
+                map.controls.push(ControlRegion {
+                    id: ControlId::QcProtocol,
+                    area: row,
+                });
+            } else if let Some(id) = qc_field_id(*field) {
+                map.fields.push(FieldRegion {
+                    id,
+                    area: text_area,
+                    text_x: text_area.x + label.chars().count() as u16 + 2,
+                });
+            }
+        }
+    }
+    if action_h == 1 {
+        frame.render_widget(
+            Paragraph::new("Enter connect | Esc close | ←/→ protocol")
+                .style(Style::default().fg(t.warning).bg(t.modal_background)),
+            Rect {
+                x: inner.x,
+                y: inner.y + inner.height - 1,
+                width: inner.width,
+                height: 1,
+            },
+        );
     }
 }
 
@@ -2664,5 +3018,88 @@ mod column_tests {
             .controls
             .iter()
             .any(|control| control.id == ControlId::SettingsWorkers));
+    }
+
+    fn paint(width: u16, height: u16, app: &mut AppState) -> String {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut map = LayoutMap::default();
+        terminal.draw(|frame| render(frame, app, &mut map)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn quick_connect_session_and_overwrite_fit_the_short_terminals() {
+        use chrono::TimeZone;
+        use dd_ftp_core::TransferDirection;
+
+        let sizes = [(64u16, 18u16), (80, 24), (100, 26)];
+        let mut connect = AppState::default();
+        connect.show_quick_connect = true;
+        connect.quick_connect.host = "files.example".into();
+        connect.quick_connect.protocol = dd_ftp_core::Protocol::Sftp;
+        for (width, height) in sizes {
+            let text = paint(width, height, &mut connect);
+            assert!(text.contains("files.example"), "{width}x{height} {text}");
+            assert!(text.contains("SFTP"), "{width}x{height}");
+            assert!(text.contains("Enter connect"), "{width}x{height} {text}");
+            assert!(text.contains("Esc close"), "{width}x{height} {text}");
+        }
+
+        let mut settings = AppState::default();
+        settings.show_settings = true;
+        settings.settings_page = SETTINGS_SESSION;
+        for (width, height) in sizes {
+            let text = paint(width, height, &mut settings);
+            assert!(
+                text.contains("Workers") || text.contains("Editor"),
+                "{width}x{height} {text}"
+            );
+            assert!(text.contains("Enter save"), "{width}x{height} {text}");
+            assert!(text.contains("Esc cancel"), "{width}x{height} {text}");
+        }
+
+        let when = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 13, 8, 30, 0)
+            .unwrap();
+        let mut current = dd_ftp_app::PendingFile::new(
+            "/tmp/source.txt",
+            "/pub/dest.txt",
+            TransferDirection::Upload,
+        );
+        current.size_bytes = Some(2048);
+        current.source_modified = Some(when);
+        current.dest_modified = Some(when);
+        let mut overwrite = AppState::default();
+        overwrite.show_prompt = true;
+        overwrite.prompt_kind = Some(PromptKind::Choice(ChoicePromptKind::Overwrite));
+        overwrite.overwrite = Some(dd_ftp_app::OverwritePrompt {
+            current,
+            remaining: vec![dd_ftp_app::PendingFile::new(
+                "/tmp/next.txt",
+                "/pub/next.txt",
+                TransferDirection::Upload,
+            )],
+            apply_all: dd_ftp_app::OverwritePolicy::Ask,
+        });
+        for (width, height) in sizes {
+            let text = paint(width, height, &mut overwrite);
+            assert!(text.contains("/tmp/source.txt"), "{width}x{height} {text}");
+            assert!(text.contains("/pub/dest.txt"), "{width}x{height} {text}");
+            assert!(text.contains("2.0K"), "{width}x{height} {text}");
+            assert!(text.contains("2026-12-13 08:30"), "{width}x{height} {text}");
+            assert!(text.contains("overwrite-all"), "{width}x{height} {text}");
+            assert!(text.contains("skip-all"), "{width}x{height} {text}");
+            assert!(text.contains("Esc abort"), "{width}x{height} {text}");
+        }
     }
 }

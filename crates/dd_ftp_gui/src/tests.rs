@@ -267,7 +267,10 @@ fn ctrl_q_confirms_during_a_transfer_and_bare_q_does_not_quit(cx: &mut TestAppCo
         assert!(!shell.quit);
         shell.handle_key("ctrl-q", cx);
         let text = shell.visible_text();
-        assert!(text.contains("Quit while a transfer is active?"), "{text}");
+        assert!(
+            text.contains("Quit? 0 pending, 0 scanning, 1 active. y confirm | n cancel"),
+            "{text}"
+        );
         assert!(text.contains("Esc: Close"), "{text}");
         shell.handle_key("escape", cx);
         assert!(!shell.quit);
@@ -2588,5 +2591,143 @@ fn plain_ftp_live_label_says_unencrypted(cx: &mut TestAppContext) {
         );
         assert!(text.contains("button:Disconnect"), "{text}");
         assert!(!text.contains("s3cret-value"), "{text}");
+    });
+}
+
+#[gpui::test]
+fn filtered_move_names_the_hidden_mark_and_leaves_it_queued_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hidden-phase8.txt"), b"hidden").unwrap();
+    std::fs::write(dir.path().join("shown-phase8.txt"), b"shown").unwrap();
+    let tree = trusted_tree();
+    tree.lock().unwrap().hold_transfers = true;
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("space", cx);
+        shell.handle_key("/", cx);
+        for ch in ["s", "h", "o", "w", "n"] {
+            shell.handle_key(ch, cx);
+        }
+        shell.handle_key("enter", cx);
+        shell.handle_key("shift-m", cx);
+        let text = shell.visible_text();
+        assert!(
+            text.contains("Moving shown-phase8.txt. Hidden marks not used (1): hidden-phase8.txt."),
+            "{text}"
+        );
+        let queued: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("queue-row:"))
+            .collect();
+        assert!(
+            queued.iter().all(|line| !line.contains("hidden-phase8")),
+            "{text}"
+        );
+        assert!(
+            queued.iter().any(|line| line.contains("shown-phase8")),
+            "{text}"
+        );
+    });
+}
+
+#[gpui::test]
+fn retained_failure_row_offers_cleanup_not_retry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = mount(cx, opts(dir.path()));
+    shell.update(cx, |shell, _cx| {
+        shell.fail_retained_for_test("/tmp/kept.txt", "/pub/kept.txt");
+        let text = shell.visible_text();
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("queue-row:") && line.contains("kept.txt"))
+            .unwrap_or("");
+        assert!(row.contains("Copied, source retained"), "{text}");
+        assert!(row.contains("Cleanup"), "{row}");
+        assert!(!row.contains("Retry"), "{row}");
+    });
+}
+
+#[gpui::test]
+fn queue_focus_stays_on_the_same_job_when_another_fails_away(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = mount(cx, opts(dir.path()));
+    shell.update(cx, |shell, cx| {
+        let (first, _second) = shell.stage_failed_pair_for_test();
+        shell.handle_key("3", cx);
+        shell.handle_key("down", cx);
+        shell.dismiss_failed_for_test(first);
+        let text = shell.visible_text();
+        let marked = text
+            .lines()
+            .find(|line| line.starts_with("queue-row:>"))
+            .unwrap_or("");
+        assert!(marked.contains("second.txt"), "{text}");
+        assert!(!marked.contains("first.txt"), "{marked}");
+    });
+}
+
+#[gpui::test]
+fn window_close_during_a_scan_asks_and_escape_leaves_the_scan(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = mount(cx, opts(dir.path()));
+    shell.update(cx, |shell, cx| {
+        shell.push_scan_for_test();
+        assert!(!shell.window_should_close());
+        assert!(!shell.quit);
+        let text = shell.visible_text();
+        assert!(
+            text.contains("Quit? 0 pending, 1 scanning, 0 active. y confirm | n cancel"),
+            "{text}"
+        );
+        shell.handle_key("escape", cx);
+        assert!(!shell.quit);
+        assert_eq!(shell.pending_scan_len(), 1);
+    });
+}
+
+#[gpui::test]
+fn site_switch_during_a_scan_counts_the_scan_and_cancel_leaves_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = opts(dir.path());
+    options.backend =
+        crate::session::Backend::fake(sample_tree(crate::session::FakeHostKey::Trusted));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.push_scan_for_test();
+        shell.fill_quick_connect(&ConnectionInfo {
+            name: "Other".into(),
+            host: "other.example".into(),
+            port: 22,
+            protocol: Protocol::Sftp,
+            username: "ada".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        });
+        for _ in 0..4 {
+            shell.handle_key("tab", cx);
+        }
+        shell.handle_key("enter", cx);
+        let asked = shell.visible_text();
+        assert!(
+            asked.contains("confirm:replace ada@files.example:22 SFTP"),
+            "{asked}"
+        );
+        assert!(asked.contains("1 scanning"), "{asked}");
+        shell.handle_key("escape", cx);
+        let cancelled = shell.visible_text();
+        assert!(cancelled.contains("Replacement cancelled"), "{cancelled}");
+        assert!(!cancelled.contains("confirm:replace"), "{cancelled}");
+        assert_eq!(shell.pending_scan_len(), 1);
+        assert!(
+            cancelled.contains("live:ada@files.example:22 SFTP"),
+            "{cancelled}"
+        );
     });
 }

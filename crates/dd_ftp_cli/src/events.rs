@@ -143,7 +143,7 @@ pub(crate) fn handle_key(
                 }
             }
         }
-        if request_quit(app) {
+        if request_quit(app, runtime) {
             return Ok(LoopControl::Quit);
         }
         return Ok(LoopControl::Continue);
@@ -422,6 +422,10 @@ pub(crate) fn handle_key(
                     }
                     reduce(app, Action::ConfirmPrompt);
                     crate::session::begin_pending_replace(app, runtime);
+                }
+                ChoicePromptKind::ConfirmDisconnect => {
+                    reduce(app, Action::ConfirmPrompt);
+                    crate::session::disconnect_session(app, runtime);
                 }
             },
             _ => {}
@@ -829,7 +833,23 @@ pub(crate) fn handle_key(
         }
         KeyCode::Char('c') => {
             if app.connected {
-                crate::session::disconnect_session(app, runtime);
+                let counts = crate::session::work_counts(app, runtime);
+                if counts.any() {
+                    let question = dd_ftp_app::work_question(
+                        counts.pending,
+                        counts.scanning,
+                        counts.active,
+                        "Disconnect",
+                    );
+                    reduce(
+                        app,
+                        Action::ShowChoicePrompt(ChoicePromptKind::ConfirmDisconnect),
+                    );
+                    app.prompt_target = Some(question.clone());
+                    reduce(app, Action::SetStatus(question));
+                } else {
+                    crate::session::disconnect_session(app, runtime);
+                }
             } else {
                 let info = selected_or_quick_connect(app);
                 crate::session::connect_off_thread(app, runtime, info);
@@ -1161,9 +1181,17 @@ pub(crate) fn quick_connect_info(app: &mut AppState) -> ConnectionInfo {
     crate::bookmarks::hydrate_password_from_keyring(app, app.quick_connect.clone(), "quick-connect")
 }
 
-pub(crate) fn request_quit(app: &mut AppState) -> bool {
-    if app.worker_running || !app.queue.active.is_empty() {
+pub(crate) fn request_quit(app: &mut AppState, runtime: &crate::session::Runtime) -> bool {
+    let counts = crate::session::work_counts(app, runtime);
+    if counts.any() || app.worker_running {
+        let active = if counts.active == 0 && app.worker_running {
+            1
+        } else {
+            counts.active
+        };
+        let question = dd_ftp_app::work_question(counts.pending, counts.scanning, active, "Quit");
         reduce(app, Action::ShowChoicePrompt(ChoicePromptKind::ConfirmQuit));
+        app.prompt_target = Some(question);
         false
     } else {
         true
@@ -2511,7 +2539,7 @@ mod site_retry_tests {
     use super::*;
     use crate::session::{test_runtime, InFlight};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use dd_ftp_app::{ChoicePromptKind, FocusPane, PromptKind};
+    use dd_ftp_app::{ChoicePromptKind, FocusPane, PendingFile, PromptKind};
     use dd_ftp_core::{
         ConnectionInfo, EntryKind, FileEntry, Protocol, TransferDirection, TransferJob,
     };
@@ -2698,6 +2726,132 @@ mod site_retry_tests {
         assert!(runtime.pending_scan.is_empty());
         assert!(runtime.in_flight.is_none());
         assert_eq!(std::fs::read(&kept).unwrap(), b"committed-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disconnect_during_a_scan_asks_and_cancel_leaves_the_batch() {
+        let mut app = AppState {
+            connected: true,
+            active_connection: Some(site("desk", "files.example", 22, Protocol::Sftp, "ada")),
+            ..Default::default()
+        };
+        app.queue.enqueue(TransferJob::new(
+            "/tmp/a.txt",
+            "/pub/a.txt",
+            TransferDirection::Upload,
+        ));
+        let (mut runtime, _rx) = test_runtime();
+        runtime.pending_scan.push_back(PendingFile::new(
+            "/tmp/b.txt",
+            "/pub/b.txt",
+            TransferDirection::Upload,
+        ));
+        press(&mut app, &mut runtime, KeyCode::Char('c'));
+        assert!(matches!(
+            app.prompt_kind,
+            Some(PromptKind::Choice(ChoicePromptKind::ConfirmDisconnect))
+        ));
+        assert!(app.status.contains("Disconnect?"), "{}", app.status);
+        assert!(app.status.contains("1 pending"), "{}", app.status);
+        assert!(app.status.contains("1 scanning"), "{}", app.status);
+        assert_eq!(runtime.pending_scan.len(), 1);
+        assert_eq!(app.queue.pending.len(), 1);
+        press(&mut app, &mut runtime, KeyCode::Char('n'));
+        assert!(app.prompt_kind.is_none());
+        assert!(app.connected);
+        assert_eq!(runtime.pending_scan.len(), 1);
+        assert_eq!(app.queue.pending.len(), 1);
+    }
+
+    #[test]
+    fn replace_during_a_scan_shows_counts_and_cancel_leaves_the_batch() {
+        let live = site("desk", "files.example", 22, Protocol::Sftp, "ada");
+        let mut app = AppState {
+            connected: true,
+            active_connection: Some(live),
+            ..Default::default()
+        };
+        app.queue.enqueue(TransferJob::new(
+            "/tmp/a.txt",
+            "/pub/a.txt",
+            TransferDirection::Upload,
+        ));
+        let (mut runtime, _rx) = test_runtime();
+        runtime.pending_scan.push_back(PendingFile::new(
+            "/tmp/b.txt",
+            "/pub/b.txt",
+            TransferDirection::Upload,
+        ));
+        crate::session::connect_off_thread(
+            &mut app,
+            &mut runtime,
+            site("other", "other.example", 22, Protocol::Sftp, "bea"),
+        );
+        assert!(matches!(
+            app.prompt_kind,
+            Some(PromptKind::Choice(ChoicePromptKind::ReplaceSession))
+        ));
+        let question = app.prompt_target.clone().unwrap_or_default();
+        assert!(question.contains("1 pending"), "{question}");
+        assert!(question.contains("1 scanning"), "{question}");
+        assert!(question.contains("0 active"), "{question}");
+        assert!(runtime.pending_replace.is_some());
+        press(&mut app, &mut runtime, KeyCode::Char('n'));
+        assert!(runtime.pending_replace.is_none());
+        assert!(app.prompt_kind.is_none());
+        assert!(app.connected);
+        assert_eq!(runtime.pending_scan.len(), 1);
+        assert_eq!(app.queue.pending.len(), 1);
+    }
+
+    #[test]
+    fn filtered_remote_move_names_hidden_marks_and_skips_them() {
+        let dir = unique_temp("dd_ftp_filter_move");
+        let file = |name: &str, path: &str| FileEntry {
+            name: name.into(),
+            path: path.into(),
+            kind: EntryKind::File,
+            size: 4,
+            modified: None,
+            permissions: None,
+        };
+        let mut app = AppState {
+            connected: true,
+            focus: FocusPane::Remote,
+            remote_cwd: "/remote".into(),
+            local_cwd: dir.display().to_string(),
+            remote_entries: vec![
+                file("a.txt", "/remote/a.txt"),
+                file("b.txt", "/remote/b.txt"),
+            ],
+            filter_pattern: "b".into(),
+            selected_remote: 0,
+            ..Default::default()
+        };
+        app.marked_remote.insert("/remote/a.txt".into());
+        let (mut runtime, _rx) = test_runtime();
+        press(&mut app, &mut runtime, KeyCode::Char('M'));
+        assert!(
+            app.status
+                .contains("Moving b.txt. Hidden marks not used (1): a.txt."),
+            "{}",
+            app.status
+        );
+        assert!(runtime
+            .pending_scan
+            .iter()
+            .all(|file| !file.remote_path.contains("a.txt")));
+        assert!(app
+            .queue
+            .pending
+            .iter()
+            .all(|job| !job.remote_path.contains("a.txt") && !job.local_path.contains("a.txt")));
+        assert!(app
+            .queue
+            .pending
+            .iter()
+            .any(|job| job.remote_path.contains("b.txt")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

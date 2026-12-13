@@ -5,6 +5,7 @@ pub mod keys;
 pub mod layout;
 pub mod reducer;
 pub mod state;
+pub mod targets;
 pub mod text_field;
 pub mod toast;
 
@@ -22,6 +23,10 @@ pub use state::{
     ChoicePromptKind, FocusPane, HostKeyView, OverwritePolicy, OverwritePrompt, PendingFile,
     PromptKind, QuickConnectField, SelectPolicy, SettingsField, SortKey, TextPromptKind, WalkRoot,
     SETTINGS_HELP, SETTINGS_LAST, SETTINGS_SESSION, SETTINGS_THEMES, WORKER_MAX_CONCURRENCY_LIMIT,
+};
+pub use targets::{
+    action_plan, action_sentence, failed_suffix, filter_indicator, queue_job_text, transfer_arrow,
+    transfer_progress, work_question, ActionPlan,
 };
 pub use text_field::TextField;
 pub use toast::{Toast, ToastLevel};

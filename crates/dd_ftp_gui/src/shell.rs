@@ -9,9 +9,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dd_ftp_app::compare::{classify_compare_indexed, index_by_name};
 use dd_ftp_app::{
-    OverwritePolicy, PendingFile, SettingsField, SortKey, TextField, WORKER_MAX_CONCURRENCY_LIMIT,
-    WalkRoot, child_between, clamp_worker_concurrency, cmp_file_entries, destination_name_taken,
+    ActionPlan, AppState, OverwritePolicy, PendingFile, SettingsField, SortKey, TextField,
+    WORKER_MAX_CONCURRENCY_LIMIT, WalkRoot, action_plan, action_sentence, child_between,
+    clamp_worker_concurrency, cmp_file_entries, destination_name_taken, filter_indicator,
     format_modified, format_size, is_dot_or_dotdot, is_public_key_name, parse_octal_mode,
+    queue_job_text, transfer_arrow, work_question,
 };
 use dd_ftp_core::{
     COPIED_SOURCE_RETAINED, ConnectionInfo, EntryKind, FileEntry, Protocol, SourceDelete,
@@ -298,6 +300,8 @@ pub struct Shell {
     quit_runtime: bool,
     pub quit: bool,
     confirm_quit: bool,
+    confirm_disconnect: bool,
+    leave_question: String,
     confirm_replace: Option<ConnectionInfo>,
     pub transfer_active: bool,
     local_cwd: PathBuf,
@@ -395,6 +399,7 @@ pub struct Shell {
     cancel_all: bool,
     active_jobs: usize,
     queue_index: usize,
+    queue_focus_id: Option<Uuid>,
     queue_scroll: ScrollHandle,
     key_scroll: ScrollHandle,
     scroll_drag: Option<PointerList>,
@@ -434,6 +439,8 @@ impl Shell {
             quit_runtime: opts.quit_runtime,
             quit: false,
             confirm_quit: false,
+            confirm_disconnect: false,
+            leave_question: String::new(),
             confirm_replace: None,
             transfer_active: false,
             local_cwd: opts.local_cwd.clone(),
@@ -530,6 +537,7 @@ impl Shell {
             cancel_all: false,
             active_jobs: 0,
             queue_index: 0,
+            queue_focus_id: None,
             queue_scroll: ScrollHandle::new(),
             key_scroll: ScrollHandle::new(),
             scroll_drag: None,
@@ -668,6 +676,54 @@ impl Shell {
     #[cfg(test)]
     pub fn set_transfer_active(&mut self, active: bool) {
         self.transfer_active = active;
+    }
+
+    #[cfg(test)]
+    pub fn push_scan_for_test(&mut self) {
+        self.pending_scan.push_back(PendingFile::new(
+            "/tmp/phase8.txt",
+            "/pub/phase8.txt",
+            TransferDirection::Upload,
+        ));
+    }
+
+    #[cfg(test)]
+    pub fn pending_scan_len(&self) -> usize {
+        self.pending_scan.len()
+    }
+
+    #[cfg(test)]
+    pub fn fail_retained_for_test(&mut self, local: &str, remote: &str) {
+        let mut job = TransferJob::new(local, remote, TransferDirection::Upload);
+        job.source_retained = true;
+        job.last_error = Some(COPIED_SOURCE_RETAINED.to_string());
+        job.delete_source = true;
+        self.queue.mark_failed(job);
+    }
+
+    #[cfg(test)]
+    pub fn stage_failed_pair_for_test(&mut self) -> (Uuid, Uuid) {
+        let first = TransferJob::new(
+            "/tmp/first.txt",
+            "/pub/first.txt",
+            TransferDirection::Upload,
+        );
+        let second = TransferJob::new(
+            "/tmp/second.txt",
+            "/pub/second.txt",
+            TransferDirection::Download,
+        );
+        let first_id = first.id;
+        let second_id = second.id;
+        self.queue.mark_failed(first);
+        self.queue.mark_failed(second);
+        (first_id, second_id)
+    }
+
+    #[cfg(test)]
+    pub fn dismiss_failed_for_test(&mut self, id: Uuid) {
+        self.queue.dismiss_failed(id);
+        self.restore_queue_focus();
     }
 
     #[allow(dead_code)]
@@ -840,6 +896,7 @@ impl Shell {
     fn modal_blocks_pointer(&self) -> bool {
         self.settings_open
             || self.confirm_quit
+            || self.confirm_disconnect
             || self.confirm_replace.is_some()
             || self.confirm_delete.is_some()
             || self.file_prompt.is_some()
@@ -868,6 +925,7 @@ impl Shell {
                 if index < len {
                     self.pane = Pane::Queue;
                     self.queue_index = index;
+                    self.remember_queue_focus();
                     self.reveal(PointerList::Queue);
                 }
             }
@@ -1010,6 +1068,7 @@ impl Shell {
             PointerList::Queue => {
                 self.pane = Pane::Queue;
                 self.queue_index = index_at(self.queue_rows().len());
+                self.remember_queue_focus();
                 self.reveal(PointerList::Queue);
             }
             PointerList::Help => {
@@ -1111,6 +1170,7 @@ impl Shell {
         } else {
             self.queue_index = (self.queue_index + 1).min(len - 1);
         }
+        self.remember_queue_focus();
         self.reveal(PointerList::Queue);
     }
 
@@ -1332,6 +1392,11 @@ impl Shell {
 
     fn connect_or_disconnect(&mut self, cx: &mut Context<Self>) {
         if self.host_key.is_some() || self.connected {
+            if self.connected && self.has_work() {
+                self.ask_leave("Disconnect");
+                self.confirm_disconnect = true;
+                return;
+            }
             self.disconnect_session();
             return;
         }
@@ -1385,9 +1450,14 @@ impl Shell {
         if self.connected {
             let live = self.live_label();
             self.confirm_replace = Some(info);
-            self.status = format!(
-                "Replace {live}? The current session stays until the new listing succeeds."
-            );
+            let (pending, scanning, active) = self.work_counts();
+            self.status = if pending > 0 || scanning > 0 || active > 0 {
+                format!(
+                    "Replace {live}? {pending} pending, {scanning} scanning, {active} active. The current session stays until the new listing succeeds. y confirm | n cancel"
+                )
+            } else {
+                format!("Replace {live}? The current session stays until the new listing succeeds.")
+            };
             return;
         }
         self.begin_connect(info, cx);
@@ -1747,7 +1817,7 @@ impl Shell {
         self.reveal(PointerList::Remote);
     }
 
-    fn remote_rows(&self) -> Vec<FileEntry> {
+    fn remote_listing(&self) -> Vec<FileEntry> {
         if !self.connected {
             return Vec::new();
         }
@@ -1758,6 +1828,37 @@ impl Shell {
         rows.extend(self.remote_entries.iter().cloned());
         rows.sort_by(|a, b| cmp_file_entries(a, b, self.sort_key, self.sort_asc));
         rows
+    }
+
+    fn name_visible(&self, name: &str) -> bool {
+        AppState::entry_visible(name, &self.filter_pattern)
+            && !(self.hide_dotfiles && name.starts_with('.') && !is_dot_or_dotdot(name))
+    }
+
+    fn remote_rows(&self) -> Vec<FileEntry> {
+        self.remote_listing()
+            .into_iter()
+            .filter(|entry| self.name_visible(&entry.name))
+            .collect()
+    }
+
+    fn reselect_remote(&mut self, previous: Option<String>) {
+        let rows = self.remote_rows();
+        if rows.is_empty() {
+            self.remote_index = 0;
+            return;
+        }
+        if let Some(name) = previous.as_deref() {
+            if let Some(index) = rows.iter().position(|entry| entry.name == name) {
+                self.remote_index = index;
+                return;
+            }
+            if self.remote_index >= rows.len() {
+                self.remote_index = rows.len() - 1;
+            }
+            return;
+        }
+        self.remote_index = 0;
     }
 
     fn request_remote_list(
@@ -1906,17 +2007,38 @@ impl Shell {
         if self.pending_scan.is_empty() && self.overwrite.is_none() {
             self.batch_policy = self.session_overwrite;
         }
+        let verb = if delete_source {
+            "Moving"
+        } else {
+            match direction {
+                TransferDirection::Upload => "Uploading",
+                TransferDirection::Download => "Downloading",
+            }
+        };
+        let sentence = match direction {
+            TransferDirection::Upload => action_sentence(verb, &self.local_action_plan()),
+            TransferDirection::Download => action_sentence(verb, &self.remote_action_plan()),
+        };
+        let walk_before = self.walk_queue.len();
+        let awaiting_before = self.awaiting_list;
         let built = match direction {
             TransferDirection::Upload => self.uploads_from_local(delete_source),
             TransferDirection::Download => self.downloads_from_remote(delete_source),
         };
         match built {
             Ok(files) => {
-                if files.is_empty() {
+                let walk_started =
+                    self.walk_queue.len() > walk_before || (self.awaiting_list && !awaiting_before);
+                if files.is_empty() && !walk_started {
                     return;
                 }
-                self.pending_scan.extend(files);
-                self.drain_scan();
+                if !files.is_empty() {
+                    self.pending_scan.extend(files);
+                    self.drain_scan();
+                }
+                if self.overwrite.is_none() && !sentence.is_empty() {
+                    self.status = sentence;
+                }
             }
             Err(err) => {
                 self.status = err.to_string();
@@ -2009,36 +2131,91 @@ impl Shell {
         self.status = "busy: scanning folder".to_string();
     }
 
+    fn plan_from_pairs(
+        all: &[(String, String)],
+        visible: &[(String, String)],
+        marks: &HashSet<String>,
+        focused: Option<(String, String)>,
+    ) -> ActionPlan {
+        let all_refs: Vec<(&str, &str)> = all
+            .iter()
+            .map(|(path, name)| (path.as_str(), name.as_str()))
+            .collect();
+        let visible_refs: Vec<(&str, &str)> = visible
+            .iter()
+            .map(|(path, name)| (path.as_str(), name.as_str()))
+            .collect();
+        let focused = focused
+            .as_ref()
+            .map(|(path, name)| (path.as_str(), name.as_str()));
+        action_plan(&all_refs, &visible_refs, marks, focused)
+    }
+
+    fn local_action_plan(&self) -> ActionPlan {
+        let all: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .map(|entry| (entry.path_key(), entry.name.clone()))
+            .collect();
+        let visible = self.visible_entries();
+        let shown: Vec<(String, String)> = visible
+            .iter()
+            .map(|entry| (entry.path_key(), entry.name.clone()))
+            .collect();
+        let focused = visible
+            .get(self.local_index)
+            .map(|entry| (entry.path_key(), entry.name.clone()));
+        Self::plan_from_pairs(&all, &shown, &self.marks, focused)
+    }
+
     fn local_action_entries(&self) -> Vec<LocalEntry> {
         let visible = self.visible_entries();
-        let marked: Vec<LocalEntry> = visible
+        let plan = self.local_action_plan();
+        plan.targets
             .iter()
-            .filter(|entry| {
-                self.marks.contains(&entry.path_key()) && !is_dot_or_dotdot(&entry.name)
+            .filter_map(|path| {
+                visible
+                    .iter()
+                    .find(|entry| &entry.path_key() == path)
+                    .cloned()
             })
-            .cloned()
+            .collect()
+    }
+
+    fn remote_pair(&self, entry: &FileEntry) -> Option<(String, String)> {
+        self.remote_mark_key(entry)
+            .map(|key| (key, entry.name.clone()))
+    }
+
+    fn remote_action_plan(&self) -> ActionPlan {
+        let all_entries = self.remote_listing();
+        let visible = self.remote_rows();
+        let all: Vec<(String, String)> = all_entries
+            .iter()
+            .filter_map(|entry| self.remote_pair(entry))
             .collect();
-        if !marked.is_empty() {
-            return marked;
-        }
-        visible.get(self.local_index).cloned().into_iter().collect()
+        let shown: Vec<(String, String)> = visible
+            .iter()
+            .filter_map(|entry| self.remote_pair(entry))
+            .collect();
+        let focused = visible
+            .get(self.remote_index)
+            .and_then(|entry| self.remote_pair(entry));
+        Self::plan_from_pairs(&all, &shown, &self.remote_marks, focused)
     }
 
     fn remote_action_entries(&self) -> Vec<FileEntry> {
-        let rows = self.remote_rows();
-        let marked: Vec<FileEntry> = rows
+        let visible = self.remote_rows();
+        let plan = self.remote_action_plan();
+        plan.targets
             .iter()
-            .filter(|entry| {
-                self.remote_mark_key(entry)
-                    .is_some_and(|key| self.remote_marks.contains(&key))
-                    && !is_dot_or_dotdot(&entry.name)
+            .filter_map(|key| {
+                visible
+                    .iter()
+                    .find(|entry| self.remote_mark_key(entry).as_ref() == Some(key))
+                    .cloned()
             })
-            .cloned()
-            .collect();
-        if !marked.is_empty() {
-            return marked;
-        }
-        rows.get(self.remote_index).cloned().into_iter().collect()
+            .collect()
     }
 
     fn remote_mark_key(&self, entry: &FileEntry) -> Option<String> {
@@ -2479,6 +2656,7 @@ impl Shell {
             self.engine.run(self.generation, job, info, cancel, max);
         }
         self.sync_transfer_flag();
+        self.restore_queue_focus();
     }
 
     fn apply_xfer(&mut self, event: XferEvent) {
@@ -2515,6 +2693,7 @@ impl Shell {
                     self.push_toast(self.status.clone());
                     self.reload_local(Reselect::KeepName);
                     self.sync_transfer_flag();
+                    self.restore_queue_focus();
                     self.resume_edit_recheck();
                     return;
                 }
@@ -2567,6 +2746,7 @@ impl Shell {
                 }
                 self.resume_edit_recheck();
                 self.pump_workers();
+                self.restore_queue_focus();
                 if completed_ok {
                     self.restore_batch_report();
                 }
@@ -2699,30 +2879,36 @@ impl Shell {
         match key {
             "up" | "k" if key != "k" || self.gui.vim_keys => {
                 self.queue_index = self.queue_index.saturating_sub(1);
+                self.remember_queue_focus();
                 self.reveal(PointerList::Queue);
             }
             "down" | "j" if key != "j" || self.gui.vim_keys => {
                 if len > 0 {
                     self.queue_index = (self.queue_index + 1).min(len - 1);
                 }
+                self.remember_queue_focus();
                 self.reveal(PointerList::Queue);
             }
             "home" => {
                 self.queue_index = 0;
+                self.remember_queue_focus();
                 self.reveal(PointerList::Queue);
             }
             "end" => {
                 self.queue_index = len.saturating_sub(1);
+                self.remember_queue_focus();
                 self.reveal(PointerList::Queue);
             }
             "pageup" | "page-up" => {
                 self.queue_index = self.queue_index.saturating_sub(LOCAL_PAGE);
+                self.remember_queue_focus();
                 self.reveal(PointerList::Queue);
             }
             "pagedown" | "page-down" => {
                 if len > 0 {
                     self.queue_index = (self.queue_index + LOCAL_PAGE).min(len - 1);
                 }
+                self.remember_queue_focus();
                 self.reveal(PointerList::Queue);
             }
             "x" | "delete" => self.cancel_highlighted(),
@@ -2750,18 +2936,14 @@ impl Shell {
             }
             _ => {}
         }
-        let len = self.queue_rows().len();
-        if len == 0 {
-            self.queue_index = 0;
-        } else if self.queue_index >= len {
-            self.queue_index = len - 1;
-        }
+        self.restore_queue_focus();
     }
 
     fn clear_pending(&mut self) {
         let count = self.queue.clear_pending();
         self.status = format!("Cleared {count} pending");
         self.sync_transfer_flag();
+        self.restore_queue_focus();
     }
 
     fn retry_failed_jobs(&mut self) {
@@ -2799,6 +2981,7 @@ impl Shell {
                     );
                 }
             }
+            self.restore_queue_focus();
             return;
         }
         self.cancel_all = false;
@@ -2809,6 +2992,7 @@ impl Shell {
         }
         self.status = retry_status(count, &refused);
         self.drain_scan();
+        self.restore_queue_focus();
     }
 
     /// Delete a retained move source. Does not enqueue the transfer again.
@@ -2893,16 +3077,90 @@ impl Shell {
         self.transfer_active = self.active_jobs > 0 || !self.queue.active.is_empty();
     }
 
+    fn work_counts(&self) -> (usize, usize, usize) {
+        let pending = self.queue.pending.len();
+        let mut active = self.queue.active.len().max(self.active_jobs);
+        if self.transfer_active && active == 0 {
+            active = 1;
+        }
+        let scanning = self.pending_scan.len() + self.walk_queue.len();
+        (pending, scanning, active)
+    }
+
+    fn has_work(&self) -> bool {
+        let (pending, scanning, active) = self.work_counts();
+        pending > 0 || scanning > 0 || active > 0
+    }
+
+    fn ask_leave(&mut self, verb: &str) {
+        let (pending, scanning, active) = self.work_counts();
+        self.leave_question = work_question(pending, scanning, active, verb);
+        self.status = self.leave_question.clone();
+    }
+
+    fn remember_queue_focus(&mut self) {
+        self.queue_focus_id = self.queue_rows().get(self.queue_index).map(|job| job.id);
+    }
+
+    fn restore_queue_focus(&mut self) {
+        let rows = self.queue_rows();
+        if let Some(id) = self.queue_focus_id
+            && let Some(index) = rows.iter().position(|job| job.id == id)
+        {
+            self.queue_index = index;
+            return;
+        }
+        let len = rows.len();
+        if len == 0 {
+            self.queue_index = 0;
+        } else if self.queue_index >= len {
+            self.queue_index = len - 1;
+        }
+    }
+
+    fn queue_row_text(&self, job: &TransferJob) -> String {
+        let (source, dest) = transfer_arrow(job);
+        let speed_eta = match self.queue.speed_and_eta(job.id) {
+            Some((speed, Some(eta))) if speed > 0.0 && job.size_bytes.is_some() => {
+                format!("{speed:.0} B/s ETA {}s", eta.as_secs())
+            }
+            _ => "ETA --:--".to_string(),
+        };
+        queue_job_text(job, &source, &dest, &speed_eta)
+    }
+
+    fn filter_bar_text(&self) -> String {
+        if !self.filter_open && self.filter_pattern.is_empty() {
+            return String::new();
+        }
+        let caret = if self.filter_open { Some('_') } else { None };
+        let matches = if self.pane == Pane::Remote {
+            self.remote_rows().len()
+        } else {
+            self.visible_entries().len()
+        };
+        filter_indicator(&self.filter_pattern, caret, matches)
+    }
+
     fn request_quit(&mut self) {
-        if self.transfer_active {
+        if self.has_work() {
+            self.ask_leave("Quit");
             self.confirm_quit = true;
         } else {
             self.quit = true;
         }
     }
 
+    pub fn window_should_close(&mut self) -> bool {
+        if self.quit {
+            return true;
+        }
+        self.request_quit();
+        self.quit
+    }
+
     fn footer_text(&self) -> String {
-        if self.settings_open || self.confirm_quit {
+        if self.settings_open || self.confirm_quit || self.confirm_disconnect {
             "F1: Settings  Esc: Close  Ctrl+Q: Quit".to_string()
         } else {
             "F1: Settings  Ctrl+Q: Quit".to_string()
@@ -2969,13 +3227,23 @@ impl Shell {
             }
             return;
         }
-        if self.confirm_quit {
+        if self.confirm_quit || self.confirm_disconnect {
             match key.as_str() {
                 "enter" | "y" => {
-                    self.stop_transfers();
-                    self.quit = true;
+                    let disconnect = self.confirm_disconnect;
+                    self.confirm_quit = false;
+                    self.confirm_disconnect = false;
+                    if disconnect {
+                        self.disconnect_session();
+                    } else {
+                        self.stop_transfers();
+                        self.quit = true;
+                    }
                 }
-                "escape" | "n" => self.confirm_quit = false,
+                "escape" | "n" => {
+                    self.confirm_quit = false;
+                    self.confirm_disconnect = false;
+                }
                 _ => {}
             }
             return;
@@ -3268,6 +3536,10 @@ impl Shell {
     }
 
     fn filter_key(&mut self, key: &str) {
+        let previous_remote = self
+            .remote_rows()
+            .get(self.remote_index)
+            .map(|entry| entry.name.clone());
         match key {
             "escape" => self.toggle_filter(),
             "enter" => self.filter_open = false,
@@ -3275,12 +3547,14 @@ impl Shell {
                 let previous = self.selected_name();
                 self.filter_pattern.pop();
                 self.reselect(previous);
+                self.reselect_remote(previous_remote);
             }
             _ => {
                 if let Some(ch) = filter_char(key) {
                     let previous = self.selected_name();
                     self.filter_pattern.push(ch);
                     self.reselect(previous);
+                    self.reselect_remote(previous_remote);
                 }
             }
         }
@@ -3288,17 +3562,27 @@ impl Shell {
 
     fn toggle_filter(&mut self) {
         let previous = self.selected_name();
+        let previous_remote = self
+            .remote_rows()
+            .get(self.remote_index)
+            .map(|entry| entry.name.clone());
         self.filter_open = !self.filter_open;
         if !self.filter_open {
             self.filter_pattern.clear();
         }
         self.reselect(previous);
+        self.reselect_remote(previous_remote);
     }
 
     fn toggle_hide(&mut self) {
         let previous = self.selected_name();
+        let previous_remote = self
+            .remote_rows()
+            .get(self.remote_index)
+            .map(|entry| entry.name.clone());
         self.hide_dotfiles = !self.hide_dotfiles;
         self.reselect(previous);
+        self.reselect_remote(previous_remote);
     }
 
     fn cycle_sort(&mut self) {
@@ -4427,6 +4711,10 @@ impl Shell {
             if self.filter_open { "-open" } else { "" },
             self.filter_pattern
         ));
+        let filter_bar = self.filter_bar_text();
+        if !filter_bar.is_empty() {
+            lines.push(format!("filter-bar:{filter_bar}"));
+        }
         lines.push(format!(
             "compare:{}",
             if self.show_compare { "on" } else { "off" }
@@ -4537,29 +4825,7 @@ impl Shell {
             } else {
                 " "
             };
-            let state = match job.status {
-                TransferStatus::Pending => "pending",
-                TransferStatus::Active => "active",
-                TransferStatus::Failed => "failed",
-                TransferStatus::Completed => "completed",
-                TransferStatus::Cancelled => "cancelled",
-            };
-            let size = job
-                .size_bytes
-                .map(|size| size.to_string())
-                .unwrap_or_else(|| "-".to_string());
-            let mut row = format!(
-                "queue-row:{mark} {}  {state}  {}/{size}",
-                xfer::base_name(&job.remote_path),
-                job.transferred_bytes
-            );
-            if let Some((speed, eta)) = self.queue.speed_and_eta(job.id) {
-                let eta = eta
-                    .map(|eta| format!("{}s", eta.as_secs()))
-                    .unwrap_or_else(|| "-".to_string());
-                row.push_str(&format!("  {speed:.0}B/s  eta {eta}"));
-            }
-            lines.push(row);
+            lines.push(format!("queue-row:{mark} {}", self.queue_row_text(job)));
         }
         if let Some(file) = &self.overwrite {
             let newer = xfer::dest_is_newer(file.source_modified, file.dest_modified);
@@ -4593,8 +4859,8 @@ impl Shell {
         for notice in &self.toasts {
             lines.push(format!("toast:{}", notice.message));
         }
-        if self.confirm_quit {
-            lines.push("Quit while a transfer is active?".to_string());
+        if self.confirm_quit || self.confirm_disconnect {
+            lines.push(self.leave_question.clone());
         }
         if self.settings_open {
             lines.push("settings-panel:right:70".to_string());
@@ -5717,13 +5983,7 @@ impl Render for Shell {
                 if self.sort_asc { "asc" } else { "desc" }
             )
         };
-        let filter_label = if self.filter_open {
-            format!("Filter: {}_", self.filter_pattern)
-        } else if self.filter_pattern.is_empty() {
-            String::new()
-        } else {
-            format!("Filter: {}", self.filter_pattern)
-        };
+        let filter_label = self.filter_bar_text();
         let sites: Vec<(usize, String, bool)> = self
             .sites
             .iter()
@@ -5813,7 +6073,8 @@ impl Render for Shell {
             .iter()
             .map(|notice| notice.message.clone())
             .collect();
-        let confirm = self.confirm_quit;
+        let confirm = self.confirm_quit || self.confirm_disconnect;
+        let leave_question = self.leave_question.clone();
         let delete_name = self.confirm_delete.clone();
         let queue_label = format!(
             "Queue  {} pending  {} active  {} failed",
@@ -5825,27 +6086,7 @@ impl Render for Shell {
             .queue_rows()
             .into_iter()
             .enumerate()
-            .map(|(index, job)| {
-                let state = match job.status {
-                    TransferStatus::Pending => "pending",
-                    TransferStatus::Active => "active",
-                    TransferStatus::Failed => "failed",
-                    TransferStatus::Completed => "completed",
-                    TransferStatus::Cancelled => "cancelled",
-                };
-                (
-                    index,
-                    format!(
-                        "{}  {state}  {}/{}",
-                        xfer::base_name(&job.remote_path),
-                        job.transferred_bytes,
-                        job.size_bytes
-                            .map(|size| size.to_string())
-                            .unwrap_or_else(|| "-".to_string())
-                    ),
-                    index == self.queue_index,
-                )
-            })
+            .map(|(index, job)| (index, self.queue_row_text(&job), index == self.queue_index))
             .collect();
         let overwrite_label = self.overwrite.as_ref().map(|file| {
             format!(
@@ -6116,7 +6357,7 @@ impl Render for Shell {
             );
         }
         if confirm {
-            column = column.child(confirm_box(cx, paint));
+            column = column.child(confirm_box(cx, &leave_question, paint));
         }
         if let Some(message) = host_key {
             column = column.child(host_key_box(cx, &message, paint));
@@ -7137,7 +7378,7 @@ fn key_picker_box(
         .child("Enter selects a file. Esc closes.")
 }
 
-fn confirm_box(cx: &mut Context<Shell>, paint: Paint) -> gpui::Stateful<gpui::Div> {
+fn confirm_box(cx: &mut Context<Shell>, question: &str, paint: Paint) -> gpui::Stateful<gpui::Div> {
     div()
         .id("confirm-quit")
         .absolute()
@@ -7155,7 +7396,7 @@ fn confirm_box(cx: &mut Context<Shell>, paint: Paint) -> gpui::Stateful<gpui::Di
         .on_click(cx.listener(|_shell, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
         }))
-        .child("Quit while a transfer is active?")
+        .child(question.to_string())
         .child("Enter confirms. Esc cancels. A bare q does not quit.")
 }
 

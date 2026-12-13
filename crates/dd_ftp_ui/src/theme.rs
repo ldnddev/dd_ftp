@@ -1,8 +1,10 @@
 use ratatui::style::Color;
 use serde::Deserialize;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::{fs, sync::RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -160,6 +162,52 @@ pub struct LoadedTheme {
 
 static THEME: RwLock<Option<LoadedTheme>> = RwLock::new(None);
 
+thread_local! {
+    static THEME_LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static THEME_LOCK_HELD: RefCell<Option<MutexGuard<'static, ()>>> =
+        const { RefCell::new(None) };
+}
+
+/// Serializes writers of `THEME`. Reentrant on the calling thread so a test
+/// can hold the guard across `apply_live_theme` and `reload_theme`.
+static THEME_LOCK: Mutex<()> = Mutex::new(());
+
+/// One level of `lock_theme_cache`. The mutex stays held until the matching
+/// level on this thread reaches zero, even if an outer guard drops first.
+pub struct ThemeCacheGuard;
+
+impl Drop for ThemeCacheGuard {
+    fn drop(&mut self) {
+        THEME_LOCK_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            if next == 0 {
+                THEME_LOCK_HELD.with(|held| {
+                    held.borrow_mut().take();
+                });
+            }
+        });
+    }
+}
+
+/// Lock the process-wide theme cache.
+///
+/// Tests that read `cached_theme` after a live edit must hold this for the
+/// whole assertion. Writers take it too, and the same thread may lock again.
+pub fn lock_theme_cache() -> ThemeCacheGuard {
+    THEME_LOCK_DEPTH.with(|depth| {
+        let current = depth.get();
+        if current == 0 {
+            let guard = THEME_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+            THEME_LOCK_HELD.with(|held| {
+                *held.borrow_mut() = Some(guard);
+            });
+        }
+        depth.set(current + 1);
+    });
+    ThemeCacheGuard
+}
+
 pub fn cached_theme() -> LoadedTheme {
     match THEME.read() {
         Ok(guard) => {
@@ -184,6 +232,7 @@ pub fn cached_theme() -> LoadedTheme {
 }
 
 pub fn reload_theme() -> LoadedTheme {
+    let _guard = lock_theme_cache();
     let loaded = load_theme_with_source();
     *THEME.write().unwrap() = Some(loaded.clone());
     loaded
@@ -710,6 +759,11 @@ pub fn apply_palette(theme: &mut Theme, palette: &ldnddev_theme::Palette) {
 }
 
 pub fn apply_live_theme(palette: &ldnddev_theme::Palette) {
+    let _guard = lock_theme_cache();
+    apply_live_theme_locked(palette);
+}
+
+fn apply_live_theme_locked(palette: &ldnddev_theme::Palette) {
     let mut loaded = cached_theme();
     apply_palette(&mut loaded.theme, palette);
     loaded.header_quotes = palette.header_quotes.clone();
@@ -717,7 +771,8 @@ pub fn apply_live_theme(palette: &ldnddev_theme::Palette) {
 }
 
 pub fn apply_saved_theme(palette: &ldnddev_theme::Palette, source: ThemeSource, path: PathBuf) {
-    apply_live_theme(palette);
+    let _guard = lock_theme_cache();
+    apply_live_theme_locked(palette);
     let mut loaded = cached_theme();
     loaded.source = source;
     loaded.path = Some(path);
@@ -789,6 +844,7 @@ pub fn refresh_followed_theme(app: &mut dd_ftp_app::AppState) -> bool {
 }
 
 fn reload_at(omarchy: &ldnddev_theme::OmarchyPaths) -> LoadedTheme {
+    let _guard = lock_theme_cache();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let home = std::env::var("HOME")
         .map(PathBuf::from)
@@ -802,11 +858,9 @@ fn reload_at(omarchy: &ldnddev_theme::OmarchyPaths) -> LoadedTheme {
 mod tests {
     use super::*;
 
-    static TEST_THEME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn cached_theme_twice_succeeds() {
-        let _guard = TEST_THEME_LOCK.lock().unwrap();
+        let _guard = lock_theme_cache();
         let first = cached_theme();
         let second = cached_theme();
         assert_eq!(first.source.label(), second.source.label());
@@ -815,7 +869,7 @@ mod tests {
 
     #[test]
     fn reload_theme_replaces_the_cache() {
-        let _guard = TEST_THEME_LOCK.lock().unwrap();
+        let _guard = lock_theme_cache();
         {
             let mut theme_guard = THEME.write().unwrap();
             *theme_guard = Some(LoadedTheme {

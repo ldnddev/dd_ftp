@@ -45,10 +45,8 @@ fn key_repeat_is_useful(code: KeyCode, app: &AppState) -> bool {
     ) {
         return true;
     }
-    let typing = app.show_filter
-        || app.is_text_prompt()
-        || app.show_quick_connect
-        || app.show_settings;
+    let typing =
+        app.show_filter || app.is_text_prompt() || app.show_quick_connect || app.show_settings;
     match code {
         KeyCode::Char(_) if typing => true,
         KeyCode::Char('j' | 'k' | 'h' | 'l') if !typing => true,
@@ -1231,7 +1229,9 @@ fn sheet_page_rows(layout: &LayoutMap) -> i32 {
 fn scroll_settings(app: &mut AppState, delta: i32) {
     app.settings_follow = false;
     if delta < 0 {
-        app.help_scroll = app.help_scroll.saturating_sub(delta.unsigned_abs() as usize);
+        app.help_scroll = app
+            .help_scroll
+            .saturating_sub(delta.unsigned_abs() as usize);
     } else {
         app.help_scroll = app
             .help_scroll
@@ -2090,6 +2090,7 @@ mod theme_overlay_tests {
 
     #[test]
     fn f2_lists_omarchy_themes_and_esc_reverts() {
+        let _theme = dd_ftp_ui::lock_theme_cache();
         let _restore = RestoreTheme;
         let dir = std::env::temp_dir().join(format!(
             "dd_ftp_omarchy_{}_{}",
@@ -2125,10 +2126,7 @@ mod theme_overlay_tests {
             picker.rows.get(picker.selected),
             Some(PickerRow::Custom)
         ));
-        assert_eq!(
-            picker.save_target,
-            ldnddev_theme::ThemeSaveTarget::Global
-        );
+        assert_eq!(picker.save_target, ldnddev_theme::ThemeSaveTarget::Global);
 
         press(&mut app, KeyCode::Enter);
         assert_eq!(body_hex(), before);
@@ -2237,6 +2235,7 @@ mod theme_overlay_tests {
 
     #[test]
     fn f1_closes_and_reverts_a_nudged_color() {
+        let _theme = dd_ftp_ui::lock_theme_cache();
         let _restore = RestoreTheme;
         dd_ftp_ui::apply_live_theme(&ldnddev_theme::Palette::builtin());
         let mut app = AppState {

@@ -15,6 +15,6 @@ pub use layout::{
 pub use render::render;
 pub use theme::{
     apply_live_theme, apply_palette, apply_saved_theme, cached_theme, close_theme,
-    extra_theme_fields, load_theme, load_theme_with_source, open_theme_ui, palette_from_theme,
-    refresh_followed_theme, reload_theme, ThemeSource,
+    extra_theme_fields, load_theme, load_theme_with_source, lock_theme_cache, open_theme_ui,
+    palette_from_theme, refresh_followed_theme, reload_theme, ThemeCacheGuard, ThemeSource,
 };

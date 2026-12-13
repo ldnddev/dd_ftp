@@ -4,7 +4,7 @@ use std::path::Path;
 
 use dd_ftp_app::PendingFile;
 use dd_ftp_core::{ConnectionInfo, Protocol, TransferDirection};
-use gpui::{AppContext, TestAppContext};
+use gpui::{AppContext, TestAppContext, VisualContext};
 use ldnddev_theme::OmarchyPaths;
 
 use crate::shell::{FieldSlot, PointerList, Shell, ShellOptions};
@@ -747,7 +747,11 @@ fn plain_ftp_status_says_unencrypted_and_ftps_does_not(cx: &mut TestAppContext) 
     shell.update(cx, |shell, cx| {
         shell.fill_quick_connect(&secret_form(Protocol::Ftp));
         shell.handle_key("c", cx);
-        let ftp = until(shell, "FTP (unencrypted)");
+        let ftp = until(shell, "live:ada@files.example:22 FTP unencrypted");
+        assert!(
+            ftp.contains("live:ada@files.example:22 FTP unencrypted"),
+            "{ftp}"
+        );
         assert!(ftp.contains("remote:/"), "{ftp}");
         assert!(!ftp.contains("s3cret-value"), "{ftp}");
         shell.handle_key("c", cx);
@@ -755,7 +759,8 @@ fn plain_ftp_status_says_unencrypted_and_ftps_does_not(cx: &mut TestAppContext) 
 
         shell.fill_quick_connect(&secret_form(Protocol::Ftps));
         shell.handle_key("c", cx);
-        let ftps = until(shell, "Connected via FTPS");
+        let ftps = until(shell, "live:ada@files.example:22 FTPS");
+        assert!(ftps.contains("live:ada@files.example:22 FTPS"), "{ftps}");
         assert!(!ftps.contains("unencrypted"), "{ftps}");
         assert!(ftps.contains("remote:/"), "{ftps}");
         assert!(!ftps.contains("s3cret-value"), "{ftps}");
@@ -1469,8 +1474,8 @@ fn ftp_chmod_is_refused(cx: &mut TestAppContext) {
         info.port = 21;
         shell.fill_quick_connect(&info);
         shell.handle_key("c", cx);
-        let text = until(shell, "Connected via FTP");
-        assert!(text.contains("unencrypted"), "{text}");
+        let text = until(shell, "live:ada@files.example:21 FTP unencrypted");
+        assert!(text.contains("FTP unencrypted"), "{text}");
         focus_first_remote_file(shell, cx);
         shell.handle_key("p", cx);
         let text = shell.visible_text();
@@ -2583,8 +2588,7 @@ fn plain_ftp_live_label_says_unencrypted(cx: &mut TestAppContext) {
         info.port = 21;
         shell.fill_quick_connect(&info);
         shell.handle_key("c", cx);
-        let text = until(shell, "Connected via FTP (unencrypted)");
-        assert!(text.contains("Connected via FTP (unencrypted)"), "{text}");
+        let text = until(shell, "live:ada@files.example:21 FTP unencrypted");
         assert!(
             text.contains("live:ada@files.example:21 FTP unencrypted"),
             "{text}"
@@ -2592,6 +2596,57 @@ fn plain_ftp_live_label_says_unencrypted(cx: &mut TestAppContext) {
         assert!(text.contains("button:Disconnect"), "{text}");
         assert!(!text.contains("s3cret-value"), "{text}");
     });
+}
+
+#[gpui::test]
+fn painted_window_shows_focus_warning_hint_and_overwrite(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("picked.txt"), b"picked").unwrap();
+    let mut options = opts(dir.path());
+    options.backend =
+        crate::session::Backend::fake(sample_tree(crate::session::FakeHostKey::Trusted));
+    cx.update(gpui_component::init);
+    let (shell, cx) = cx.add_window_view(|_window, cx| Shell::open(options, cx));
+    cx.focus(&shell);
+    shell.update(cx, |shell, cx| {
+        let mut info = secret_form(Protocol::Ftp);
+        info.port = 21;
+        shell.fill_quick_connect(&info);
+        shell.handle_key("c", cx);
+        let text = until(shell, "live:ada@files.example:21 FTP unencrypted");
+        assert!(
+            text.contains("live:ada@files.example:21 FTP unencrypted"),
+            "{text}"
+        );
+        shell.handle_key("f3", cx);
+        shell.show_overwrite_for_test();
+        cx.notify();
+    });
+    let painted = Shell::take_painted();
+    let joined = painted.join("\n");
+    assert!(
+        painted.iter().any(|line| line.contains("FTP unencrypted")),
+        "{joined}"
+    );
+    assert!(painted.iter().any(|line| line.contains('▶')), "{joined}");
+    assert!(
+        painted.iter().any(|line| line.contains("Tab cycle")),
+        "{joined}"
+    );
+    for action in ["Skip", "Overwrite", "Rename", "Abort"] {
+        assert!(
+            painted.iter().any(|line| line == action),
+            "{action} missing\n{joined}"
+        );
+    }
+    assert!(
+        painted.iter().all(|line| !line.contains("Connected via")),
+        "{joined}"
+    );
+    assert!(
+        painted.iter().all(|line| !line.contains("s3cret-value")),
+        "{joined}"
+    );
 }
 
 #[gpui::test]

@@ -3171,4 +3171,95 @@ mod column_tests {
             assert!(text.contains("Esc abort"), "{width}x{height} {text}");
         }
     }
+
+    #[test]
+    fn painted_focus_ftp_warning_and_overwrite_survive_every_size() {
+        use chrono::TimeZone;
+        use dd_ftp_core::TransferDirection;
+
+        let sizes = [(64u16, 18u16), (80, 24), (100, 26), (120, 34)];
+
+        let mut connect = AppState::default();
+        connect.show_quick_connect = true;
+        connect.quick_connect.host = "files.example".into();
+        connect.quick_connect.protocol = dd_ftp_core::Protocol::Sftp;
+        connect.status = "idle".into();
+
+        let mut browser = AppState::default();
+        browser.status = "idle".into();
+        browser.header_copy = "tagline".into();
+        browser.focus = FocusPane::Local;
+        browser.connected = true;
+        browser.local_entries = vec![entry("picked.txt", 12, Some("644"))];
+        browser.selected_local = 0;
+        browser.active_connection = Some(dd_ftp_core::ConnectionInfo {
+            name: "Desk".into(),
+            host: "files.example".into(),
+            port: 21,
+            protocol: dd_ftp_core::Protocol::Ftp,
+            username: "ada".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        });
+
+        let when = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 13, 8, 30, 0)
+            .unwrap();
+        let mut current = dd_ftp_app::PendingFile::new(
+            "/tmp/source.txt",
+            "/pub/dest.txt",
+            TransferDirection::Upload,
+        );
+        current.size_bytes = Some(2048);
+        current.source_modified = Some(when);
+        current.dest_modified = Some(when);
+        let mut overwrite = AppState::default();
+        overwrite.status = "idle".into();
+        overwrite.show_prompt = true;
+        overwrite.prompt_kind = Some(PromptKind::Choice(ChoicePromptKind::Overwrite));
+        overwrite.overwrite = Some(dd_ftp_app::OverwritePrompt {
+            current,
+            remaining: vec![dd_ftp_app::PendingFile::new(
+                "/tmp/next.txt",
+                "/pub/next.txt",
+                TransferDirection::Upload,
+            )],
+            apply_all: dd_ftp_app::OverwritePolicy::Ask,
+        });
+
+        for (width, height) in sizes {
+            let quick = paint(width, height, &mut connect);
+            assert!(quick.contains("files.example"), "{width}x{height}");
+            assert!(quick.contains("SFTP"), "{width}x{height}");
+            assert!(quick.contains("Enter connect"), "{width}x{height}");
+            assert!(quick.contains("Esc close"), "{width}x{height}");
+
+            let listed = paint(width, height, &mut browser);
+            assert!(
+                listed.contains('▶'),
+                "{width}x{height} lost the focus marker"
+            );
+            assert!(listed.contains("picked.txt"), "{width}x{height}");
+            assert!(
+                listed.contains("FTP unencrypted"),
+                "{width}x{height} lost the FTP warning"
+            );
+            assert!(
+                !listed.contains("s3cret-value"),
+                "{width}x{height} painted the password"
+            );
+            assert!(
+                !listed.contains("Connected via"),
+                "{width}x{height} used the status sentence"
+            );
+
+            let dialog = paint(width, height, &mut overwrite);
+            assert!(dialog.contains("/tmp/source.txt"), "{width}x{height}");
+            assert!(dialog.contains("/pub/dest.txt"), "{width}x{height}");
+            assert!(dialog.contains("overwrite-all"), "{width}x{height}");
+            assert!(dialog.contains("skip-all"), "{width}x{height}");
+            assert!(dialog.contains("Esc abort"), "{width}x{height}");
+        }
+    }
 }

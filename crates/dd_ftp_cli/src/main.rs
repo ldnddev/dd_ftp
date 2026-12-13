@@ -7,6 +7,9 @@ mod paths;
 mod session;
 mod workers;
 
+#[cfg(test)]
+mod live_ftp;
+
 use std::{future::poll_fn, io, time::Duration};
 
 use anyhow::Result;

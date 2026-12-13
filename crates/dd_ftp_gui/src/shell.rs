@@ -48,6 +48,24 @@ use crate::prefs::{self, GuiSettings};
 use crate::shortcuts;
 use crate::theme_load::{self, LoadedTheme};
 
+#[cfg(test)]
+thread_local! {
+    static PAINTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Text handed to the window. Tests read this after a frame, not the status dump.
+fn shown(text: impl Into<String>) -> String {
+    let text = text.into();
+    #[cfg(test)]
+    PAINTED.with(|lines| lines.borrow_mut().push(text.clone()));
+    text
+}
+
+#[cfg(test)]
+fn clear_painted() {
+    PAINTED.with(|lines| lines.borrow_mut().clear());
+}
+
 const THEME_EXTRAS: &[ColorField] = &[EXTRA_MODAL_HEADER, EXTRA_SELECTION];
 const PAGE_NAMES: [&str; 4] = ["Themes", "Window", "Session", "Help"];
 const BUSY_BARS: [char; 4] = ['▃', '▅', '█', '▅'];
@@ -778,6 +796,21 @@ impl Shell {
     pub fn set_overwrite_for_test(&mut self, policy: OverwritePolicy) {
         self.session_overwrite = policy;
         self.batch_policy = policy;
+    }
+
+    #[cfg(test)]
+    pub fn show_overwrite_for_test(&mut self) {
+        self.overwrite = Some(PendingFile::new(
+            "/tmp/source.txt",
+            "/pub/dest.txt",
+            TransferDirection::Upload,
+        ));
+    }
+
+    /// Strings from the last painted frame. Empty until the window draws.
+    #[cfg(test)]
+    pub fn take_painted() -> Vec<String> {
+        PAINTED.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
     }
 
     #[cfg(test)]
@@ -6775,6 +6808,8 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_jobs();
         self.arm_local_wake(cx);
+        #[cfg(test)]
+        clear_painted();
         let hits = self.form_hits();
         if self.quit && self.quit_runtime {
             cx.quit();
@@ -7505,7 +7540,7 @@ fn header_bar(identity: &str, busy: Option<&str>, paint: Paint) -> gpui::Div {
             .text_color(paint.secondary)
             .overflow_hidden()
             .whitespace_nowrap()
-            .child(identity.to_string()),
+            .child(shown(identity.to_string())),
     )
 }
 
@@ -7535,7 +7570,7 @@ fn name_size_modified(row: &ListedRow, paint: Paint) -> gpui::Div {
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .child(format!("{prefix}{}", row.name)),
+                .child(shown(format!("{prefix}{}", row.name))),
         )
         .child(
             div()
@@ -7889,7 +7924,7 @@ fn action_button(
         .bg(paint.raised)
         .border_1()
         .border_color(paint.border)
-        .child(text)
+        .child(shown(text))
         .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
             shell.press_labeled(action, cx);
             cx.stop_propagation();
@@ -8934,7 +8969,7 @@ fn settings_panel(
                                 .px(px(8.0))
                                 .py(px(4.0))
                                 .text_color(paint.secondary)
-                                .child(settings.hint.clone()),
+                                .child(shown(settings.hint.clone())),
                         )
                         .child(scroll_el),
                 ),
@@ -9070,7 +9105,7 @@ fn session_column(
     .child(
         div()
             .text_color(paint.secondary)
-            .child(settings.hint.clone()),
+            .child(shown(settings.hint.clone())),
     )
 }
 

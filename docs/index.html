@@ -251,7 +251,7 @@
         <div class="callout">
           <p>The installer warns if the target directory is not on <code>PATH</code>. Add <code>~/.local/bin</code> if <code>dd_ftp</code> is not found after install.</p>
         </div>
-        <p>On Linux the same run writes <code>dd_ftp.desktop</code> so the TUI shows up in the application menu and opens in a terminal. A home install uses <code>${XDG_DATA_HOME:-~/.local/share}/applications</code>. A prefix outside your home directory, such as <code>/usr/local/bin</code>, uses that prefix's <code>share/applications</code>. Each install refreshes the launcher. macOS and Windows skip it.</p>
+        <p>On Linux the same run writes <code>dd_ftp.desktop</code> so the TUI shows up in the application menu as <code>dd_ftp</code> and opens in a terminal. The window launcher is <code>dd_ftp-gui.desktop</code> and its menu name is <code>dd_ftp GUI</code>. A home install uses <code>${XDG_DATA_HOME:-~/.local/share}/applications</code>. A prefix outside your home directory, such as <code>/usr/local/bin</code>, uses that prefix's <code>share/applications</code>. Each install refreshes the launcher. macOS and Windows skip it.</p>
 
         <h3>From a local checkout</h3>
         <pre><code>./install.sh                  # release cargo build → ~/.local/bin

@@ -22,7 +22,7 @@ Pin a release: `bash -s -- --version v1.10.1`.
 |---|---|
 | (no flag, with a terminal) | Asks. Default is the terminal app. |
 | `--tui` | `dd_ftp` and, on Linux, its application-menu launcher |
-| `--gui` | `dd_ftp-gui` and, on Linux, its launcher. Does not replace `dd_ftp_theme.yml`. |
+| `--gui` | `dd_ftp-gui` and, on Linux, a launcher named `dd_ftp GUI`. Does not replace `dd_ftp_theme.yml`. |
 | `--both` | Both binaries and both launchers |
 | `INSTALL_GUI=1` | Same as `--both` when no target flag is passed |
 

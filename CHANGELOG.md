@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- The Linux window launcher is named `dd_ftp GUI` in the application menu. The terminal launcher stays `dd_ftp`.
+
 ## [1.10.1] - 2026-11-28
 
 ### Added

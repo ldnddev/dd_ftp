@@ -615,7 +615,7 @@ write_gui_desktop() {
     printf '%s\n' "[Desktop Entry]"
     printf '%s\n' "Type=Application"
     printf '%s\n' "Version=1.0"
-    printf '%s\n' "Name=dd_ftp"
+    printf '%s\n' "Name=dd_ftp GUI"
     printf '%s\n' "GenericName=FTP client"
     printf '%s\n' "Comment=FTP, SFTP, and FTPS in a window"
     printf '%s\n' "Exec=${exec_q}"
@@ -1204,6 +1204,7 @@ PY
   bin_path="$(installed_bin_path)"
   [[ -f "$desk" ]] || fail "self-test: launcher was not written"
   [[ "$(stat -c '%a' "$desk")" == "644" ]] || fail "self-test: launcher mode was $(stat -c '%a' "$desk")"
+  grep -Fx 'Name=dd_ftp' "$desk" >/dev/null || fail "self-test: terminal launcher name"
   grep -F 'Terminal=true' "$desk" >/dev/null || fail "self-test: launcher is not a terminal app"
   grep -F 'Categories=Network;FileTransfer;' "$desk" >/dev/null \
     || fail "self-test: launcher categories missing"
@@ -1225,6 +1226,8 @@ PY
   install_gui_launcher
   gui_desk="$(gui_desktop_path)"
   [[ -f "$gui_desk" ]] || fail "self-test: window launcher was not written"
+  grep -Fx 'Name=dd_ftp GUI' "$gui_desk" >/dev/null \
+    || fail "self-test: window launcher name"
   grep -F 'Terminal=false' "$gui_desk" >/dev/null \
     || fail "self-test: window launcher is a terminal app"
   grep -F 'StartupNotify=true' "$gui_desk" >/dev/null \

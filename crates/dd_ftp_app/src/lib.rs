@@ -2,6 +2,7 @@ pub mod actions;
 pub mod compare;
 pub mod create;
 pub mod keys;
+pub mod layout;
 pub mod reducer;
 pub mod state;
 pub mod text_field;
@@ -10,6 +11,10 @@ pub mod toast;
 pub use actions::Action;
 pub use create::{create_target_for_protocol, plan_new_file, CreateTarget, NewFilePlan};
 pub use dd_ftp_transfer::RetryPick;
+pub use layout::{
+    cell_width, child_between, fit_cells, format_modified, format_size, parent_dir, remote_leaf,
+    resolve_startup_cwd,
+};
 pub use reducer::reduce;
 pub use state::{
     clamp_worker_concurrency, cmp_file_entries, destination_name_taken, is_dot_or_dotdot,

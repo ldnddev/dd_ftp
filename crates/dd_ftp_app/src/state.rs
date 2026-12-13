@@ -139,6 +139,8 @@ pub enum ChoicePromptKind {
     CreateCollision,
     /// Confirmed replace of a New File collision. Overwrite or cancel.
     CreateReplace,
+    /// A new connection was requested while one is already live.
+    ReplaceSession,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -431,6 +433,10 @@ pub const SETTINGS_LAST: u8 = 2;
 pub struct AppState {
     pub connected: bool,
     pub local_cwd: String,
+    /// Child name to select on the next local listing. Consumed by `SetLocalEntries`.
+    pub prefer_local_name: Option<String>,
+    /// Child name to select on the next remote listing. Consumed by `SetRemoteEntries`.
+    pub prefer_remote_name: Option<String>,
     pub remote_cwd: String,
     pub local_entries: Vec<FileEntry>,
     pub remote_entries: Vec<FileEntry>,
@@ -820,6 +826,8 @@ impl Default for AppState {
         Self {
             connected: false,
             local_cwd: ".".to_string(),
+            prefer_local_name: None,
+            prefer_remote_name: None,
             remote_cwd: "/".to_string(),
             local_entries: vec![],
             remote_entries: vec![],

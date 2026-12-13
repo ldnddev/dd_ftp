@@ -4,9 +4,9 @@ use std::sync::atomic::Ordering;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use dd_ftp_app::{
-    parse_octal_mode, reduce, Action, AppState, ChoicePromptKind, FocusPane, PromptKind,
-    QuickConnectField, SelectPolicy, SettingsField, TextPromptKind, SETTINGS_HELP, SETTINGS_LAST,
-    SETTINGS_SESSION, SETTINGS_THEMES,
+    child_between, parent_dir, parse_octal_mode, reduce, remote_leaf, Action, AppState,
+    ChoicePromptKind, FocusPane, PromptKind, QuickConnectField, SelectPolicy, SettingsField,
+    TextPromptKind, SETTINGS_HELP, SETTINGS_LAST, SETTINGS_SESSION, SETTINGS_THEMES,
 };
 use dd_ftp_core::{ConnectionInfo, TransferStatus};
 use dd_ftp_storage::SecretStore;
@@ -379,6 +379,9 @@ pub(crate) fn handle_key(
                 if kind == ChoicePromptKind::ConfirmEditBinary {
                     crate::session::cancel_edit(app, runtime, true);
                 }
+                if kind == ChoicePromptKind::ReplaceSession {
+                    runtime.pending_replace = None;
+                }
                 crate::session::reject_host_key(runtime);
                 reduce(app, Action::CancelPrompt);
             }
@@ -412,6 +415,13 @@ pub(crate) fn handle_key(
                 ChoicePromptKind::ConfirmEditBinary => {
                     reduce(app, Action::ConfirmPrompt);
                     runtime.editor_ready = true;
+                }
+                ChoicePromptKind::ReplaceSession => {
+                    if crate::session::io_busy(runtime) {
+                        return Ok(LoopControl::Continue);
+                    }
+                    reduce(app, Action::ConfirmPrompt);
+                    crate::session::begin_pending_replace(app, runtime);
                 }
             },
             _ => {}
@@ -676,9 +686,6 @@ pub(crate) fn handle_key(
             }
             KeyCode::Char('c') => {
                 if let Some(mut bm) = app.bookmarks.get(app.selected_bookmark).cloned() {
-                    if app.connected {
-                        crate::session::disconnect_session(app, runtime);
-                    }
                     if bm.password.is_none() {
                         if let Ok(Some(secret)) =
                             SecretStore::load_password(&bm.name, &bm.username, &bm.host, bm.port)
@@ -930,10 +937,18 @@ pub(crate) fn navigate_local_path(app: &mut AppState, runtime: &mut Runtime, pat
     if path == app.local_cwd {
         return;
     }
+    let child = child_between(&app.local_cwd, &path);
+    let select = if child.is_some() {
+        app.prefer_local_name = child;
+        SelectPolicy::PreserveName
+    } else {
+        app.prefer_local_name = None;
+        SelectPolicy::Reset
+    };
     crate::session::request_local_list(
         runtime,
         path.clone(),
-        SelectPolicy::Reset,
+        select,
         Some(format!("Local cwd: {path}")),
     );
 }
@@ -949,23 +964,28 @@ pub(crate) fn navigate_remote_path(app: &mut AppState, runtime: &mut Runtime, pa
     if path == app.remote_cwd {
         return;
     }
+    let child = child_between(&app.remote_cwd, &path);
+    let select = if child.is_some() {
+        app.prefer_remote_name = child;
+        SelectPolicy::PreserveName
+    } else {
+        app.prefer_remote_name = None;
+        SelectPolicy::Reset
+    };
     runtime.list_ok_status = Some(format!("Remote cwd: {path}"));
     runtime.list_err_prefix = "Remote enter failed".to_string();
-    crate::session::list_remote(app, runtime, path, SelectPolicy::Reset, true);
+    crate::session::list_remote(app, runtime, path, select, true);
 }
 
 pub(crate) fn navigate_into_directory(app: &mut AppState, runtime: &mut Runtime) {
     match app.focus {
         dd_ftp_app::FocusPane::Local => {
             if let Some(entry) = app.selected_local_entry().cloned() {
-                if entry.kind == dd_ftp_core::EntryKind::Directory {
-                    let path = entry.path;
-                    crate::session::request_local_list(
-                        runtime,
-                        path.clone(),
-                        SelectPolicy::Reset,
-                        Some(format!("Local cwd: {path}")),
-                    );
+                if entry.name == "." {
+                    return;
+                }
+                if entry.name == ".." || entry.kind == dd_ftp_core::EntryKind::Directory {
+                    navigate_local_path(app, runtime, entry.path);
                 }
             }
         }
@@ -980,6 +1000,13 @@ pub(crate) fn navigate_into_directory(app: &mut AppState, runtime: &mut Runtime)
 
             if let Some(entry) = app.selected_remote_entry().cloned() {
                 if entry.kind == dd_ftp_core::EntryKind::Directory {
+                    if entry.name == "." {
+                        return;
+                    }
+                    if entry.name == ".." {
+                        navigate_parent_directory(app, runtime);
+                        return;
+                    }
                     let next = match crate::paths::safe_remote_child(&app.remote_cwd, &entry.name) {
                         Ok(p) => p,
                         Err(_) => {
@@ -987,9 +1014,7 @@ pub(crate) fn navigate_into_directory(app: &mut AppState, runtime: &mut Runtime)
                             return;
                         }
                     };
-                    runtime.list_ok_status = Some(format!("Remote cwd: {next}"));
-                    runtime.list_err_prefix = "Remote enter failed".to_string();
-                    crate::session::list_remote(app, runtime, next, SelectPolicy::Reset, true);
+                    navigate_remote_path(app, runtime, next);
                 } else {
                     reduce(
                         app,
@@ -1005,19 +1030,20 @@ pub(crate) fn navigate_into_directory(app: &mut AppState, runtime: &mut Runtime)
 pub(crate) fn navigate_parent_directory(app: &mut AppState, runtime: &mut Runtime) {
     match app.focus {
         dd_ftp_app::FocusPane::Local => {
-            let parent = Path::new(&app.local_cwd)
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| app.local_cwd.clone());
-
+            let Some(parent) = parent_dir(&app.local_cwd) else {
+                return;
+            };
+            let parent = parent.to_string_lossy().into_owned();
             if parent == app.local_cwd {
                 return;
             }
+            app.prefer_local_name = Path::new(&app.local_cwd)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
             crate::session::request_local_list(
                 runtime,
                 parent.clone(),
-                SelectPolicy::Reset,
+                SelectPolicy::PreserveName,
                 Some(format!("Local cwd: {parent}")),
             );
         }
@@ -1034,9 +1060,10 @@ pub(crate) fn navigate_parent_directory(app: &mut AppState, runtime: &mut Runtim
             if parent == app.remote_cwd {
                 return;
             }
+            app.prefer_remote_name = remote_leaf(&app.remote_cwd);
             runtime.list_ok_status = Some(format!("Remote cwd: {parent}"));
             runtime.list_err_prefix = "Remote parent failed".to_string();
-            crate::session::list_remote(app, runtime, parent, SelectPolicy::Reset, true);
+            crate::session::list_remote(app, runtime, parent, SelectPolicy::PreserveName, true);
         }
         dd_ftp_app::FocusPane::Queue => {}
     }
@@ -1945,6 +1972,50 @@ mod key_picker_io_tests {
         }
         assert_eq!(app.local_cwd, nested.to_string_lossy());
         assert!(app.local_entries.iter().any(|entry| entry.name == "."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_of_dot_does_not_start_a_list() {
+        let mut app = AppState::default();
+        assert_eq!(app.local_cwd, ".");
+        let (mut runtime, _rx) = test_runtime();
+        navigate_parent_directory(&mut app, &mut runtime);
+        assert!(!runtime.local_list_pending);
+        assert_eq!(app.local_cwd, ".");
+    }
+
+    #[tokio::test]
+    async fn parent_navigation_selects_the_directory_just_left() {
+        use std::time::Duration;
+
+        let dir = unique_temp("dd_ftp_parent");
+        let leaf = dir.join("a").join("b").join("c");
+        std::fs::create_dir_all(&leaf).expect("nested");
+        let mut app = AppState {
+            local_cwd: leaf.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let (mut runtime, mut rx) = test_runtime();
+        for expected in ["c", "b", "a"] {
+            navigate_parent_directory(&mut app, &mut runtime);
+            let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("local list")
+                .expect("message");
+            match &msg {
+                crate::session::IoMessage::LocalListDone { select, .. } => {
+                    assert_eq!(*select, dd_ftp_app::SelectPolicy::PreserveName);
+                }
+                _ => panic!("expected LocalListDone"),
+            }
+            crate::session::handle_io_message(&mut app, &mut runtime, msg);
+            assert_eq!(
+                app.selected_local_entry().map(|entry| entry.name.as_str()),
+                Some(expected)
+            );
+        }
+        assert_eq!(app.local_cwd, dir.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

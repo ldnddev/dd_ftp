@@ -18,7 +18,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use dd_ftp_app::{reduce, Action, AppState, OverwritePolicy};
+use dd_ftp_app::{reduce, resolve_startup_cwd, Action, AppState, OverwritePolicy};
 use dd_ftp_storage::{AppConfig, SiteManager};
 use futures_core::Stream;
 use ratatui::{backend::CrosstermBackend, Terminal};
@@ -49,8 +49,12 @@ async fn main() -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    let current = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let startup = resolve_startup_cwd(None, &current);
+    let startup_text = startup.display().to_string();
     let mut app = AppState {
-        local_entries: local_list(".").unwrap_or_default(),
+        local_cwd: startup_text.clone(),
+        local_entries: local_list(&startup_text).unwrap_or_default(),
         quick_connect: connection_info_from_env(),
         ..Default::default()
     };
@@ -72,8 +76,10 @@ async fn main() -> Result<()> {
                 },
             );
             if let Some(path) = cfg.last_local_cwd.as_deref() {
-                if let Ok(entries) = local_list(path) {
-                    app.local_cwd = path.to_string();
+                let resolved = resolve_startup_cwd(Some(path), &current);
+                let resolved_text = resolved.display().to_string();
+                if let Ok(entries) = local_list(&resolved_text) {
+                    app.local_cwd = resolved_text;
                     app.local_entries = entries;
                 }
             }

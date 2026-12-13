@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 chrono.workspace = true
 dd_ftp_core = { path = "../dd_ftp_core" }
+unicode-width = "0.2"
 dd_ftp_transfer = { path = "../dd_ftp_transfer" }
 serde.workspace = true
 tokio.workspace = true

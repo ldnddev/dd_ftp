@@ -56,7 +56,7 @@ impl Default for Theme {
             modal_labels: Color::Rgb(0x64, 0xb4, 0xf5),
             modal_header: Color::Rgb(0x64, 0xb4, 0xf5),
             modal_text: Color::Rgb(0xf5, 0xf6, 0xf7),
-            selected_background: Color::Rgb(0x0f, 0x11, 0x14),
+            selected_background: Color::Rgb(0x3a, 0x44, 0x50),
             border_default: Color::Rgb(0xf5, 0xf6, 0xf7),
             border_active: Color::Rgb(0x64, 0xb4, 0xf5),
             input_border_default: Color::Rgb(0xf5, 0xf6, 0xf7),
@@ -936,6 +936,11 @@ mod tests {
         assert_eq!(loaded.source.label(), "default");
         assert!(loaded.theme.omarchy.is_none());
         assert_eq!(hex(loaded.theme.base_background), "#0F1114");
+        assert_eq!(hex(loaded.theme.selected_background), "#3A4450");
+        assert_ne!(
+            loaded.theme.selected_background,
+            loaded.theme.base_background
+        );
     }
 
     #[test]

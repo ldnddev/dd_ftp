@@ -237,7 +237,10 @@ pub fn reduce(state: &mut AppState, action: Action) {
             set_status(state, if value { "Connected" } else { "Disconnected" });
         }
         Action::SetLocalEntries { entries, select } => {
-            let previous_name = state.selected_local_entry().map(|e| e.name.clone());
+            let previous_name = state
+                .prefer_local_name
+                .take()
+                .or_else(|| state.selected_local_entry().map(|e| e.name.clone()));
             state.local_entries = entries;
             if select == SelectPolicy::Reset {
                 state.marked_local.clear();
@@ -258,7 +261,10 @@ pub fn reduce(state: &mut AppState, action: Action) {
             state.selected_local = idx;
         }
         Action::SetRemoteEntries { entries, select } => {
-            let previous_name = state.selected_remote_entry().map(|e| e.name.clone());
+            let previous_name = state
+                .prefer_remote_name
+                .take()
+                .or_else(|| state.selected_remote_entry().map(|e| e.name.clone()));
             state.remote_entries = entries;
             if select == SelectPolicy::Reset {
                 state.marked_remote.clear();

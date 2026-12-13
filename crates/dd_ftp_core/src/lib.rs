@@ -7,7 +7,7 @@ pub mod stage;
 pub mod traits;
 pub mod transfer;
 
-pub use connection::{ConnectionInfo, Protocol};
+pub use connection::{live_connection_label, ConnectionInfo, Protocol};
 pub use error::CoreError;
 pub use filesystem::{EntryKind, FileEntry};
 pub use local_open::{

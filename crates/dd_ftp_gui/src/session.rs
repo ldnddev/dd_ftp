@@ -560,7 +560,8 @@ fn worker(backend: Backend, cmd_rx: Receiver<Cmd>, evt_tx: Sender<SessionEvent>)
                 info,
                 path,
             } => {
-                drop_live(&runtime, &mut live);
+                let mut previous = live.take();
+                let was_connected = fake.as_ref().is_some_and(|fake| fake.connected);
                 if let Some(fake) = fake.as_mut() {
                     fake.connected = false;
                 }
@@ -576,6 +577,7 @@ fn worker(backend: Backend, cmd_rx: Receiver<Cmd>, evt_tx: Sender<SessionEvent>)
                 };
                 match outcome {
                     Ok((session, entries)) => {
+                        drop_live(&runtime, &mut previous);
                         live = session;
                         if let Some(fake) = fake.as_mut() {
                             fake.connected = true;
@@ -592,6 +594,10 @@ fn worker(backend: Backend, cmd_rx: Receiver<Cmd>, evt_tx: Sender<SessionEvent>)
                         }
                     }
                     Err(err) => {
+                        live = previous;
+                        if was_connected && let Some(fake) = fake.as_mut() {
+                            fake.connected = true;
+                        }
                         let message = redact(
                             &format!(
                                 "Connect failed for {}@{}:{} via {} -> {err}",

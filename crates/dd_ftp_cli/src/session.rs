@@ -200,6 +200,10 @@ pub(crate) struct Runtime {
     /// Remote path requested by a connect. Assigned only after the listing succeeds.
     pub pending_remote_cwd: Option<String>,
     pub nav_retry: Option<NavRetry>,
+    /// UI session parked while a replacement connect is in flight.
+    pub replaced: Option<SessionHandle>,
+    /// Connection waiting for the replace confirmation.
+    pub pending_replace: Option<ConnectionInfo>,
 }
 
 impl Runtime {
@@ -240,6 +244,8 @@ impl Runtime {
             commit_remote_cwd: false,
             pending_remote_cwd: None,
             nav_retry: None,
+            replaced: None,
+            pending_replace: None,
         }
     }
 
@@ -643,22 +649,13 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                     session: sftp,
                     entries,
                 }) => {
-                    runtime.handle = Some(SessionHandle::Sftp(sftp));
-                    if let Some(cwd) = pending_cwd {
-                        app.remote_cwd = cwd;
-                    }
-                    reduce(app, Action::SetConnected(true));
-                    reduce(
+                    finish_connected(
                         app,
-                        Action::SetRemoteEntries {
-                            entries,
-                            select: SelectPolicy::Reset,
-                        },
-                    );
-                    app.active_connection = Some(info.clone());
-                    reduce(
-                        app,
-                        Action::SetStatus(connected_status(&info, &app.remote_cwd)),
+                        runtime,
+                        info,
+                        SessionHandle::Sftp(sftp),
+                        entries,
+                        pending_cwd,
                     );
                 }
                 Ok(ConnectOk::Ftp {
@@ -666,28 +663,26 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                     session: ftp,
                     entries,
                 }) => {
-                    runtime.handle = Some(SessionHandle::Ftp(ftp));
-                    if let Some(cwd) = pending_cwd {
-                        app.remote_cwd = cwd;
-                    }
-                    reduce(app, Action::SetConnected(true));
-                    reduce(
+                    finish_connected(
                         app,
-                        Action::SetRemoteEntries {
-                            entries,
-                            select: SelectPolicy::Reset,
-                        },
-                    );
-                    app.active_connection = Some(info.clone());
-                    reduce(
-                        app,
-                        Action::SetStatus(connected_status(&info, &app.remote_cwd)),
+                        runtime,
+                        info,
+                        SessionHandle::Ftp(ftp),
+                        entries,
+                        pending_cwd,
                     );
                 }
                 Err(err) => {
-                    drop_ui_sessions(runtime);
-                    reduce(app, Action::SetConnected(false));
-                    reduce(app, Action::ShowError(err.to_string()));
+                    if let Some(previous) = runtime.replaced.take() {
+                        runtime.handle = Some(previous);
+                        reduce(app, Action::ShowError(err.to_string()));
+                    } else if app.connected {
+                        reduce(app, Action::ShowError(err.to_string()));
+                    } else {
+                        drop_ui_sessions(runtime);
+                        reduce(app, Action::SetConnected(false));
+                        reduce(app, Action::ShowError(err.to_string()));
+                    }
                 }
             }
             maybe_resume_drain(app, runtime);
@@ -756,6 +751,7 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                 }
                 Err(err) => {
                     runtime.list_ok_status = None;
+                    app.prefer_remote_name = None;
                     if commit_cwd && path != app.remote_cwd {
                         runtime.nav_retry = Some(NavRetry::Remote(path.clone()));
                         reduce(app, Action::SetStatus(couldnt_open(&path, &app.remote_cwd)));
@@ -941,6 +937,7 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                     }
                 }
                 Err(err) => {
+                    app.prefer_local_name = None;
                     if path != app.local_cwd {
                         runtime.nav_retry = Some(NavRetry::Local(path.clone()));
                         reduce(app, Action::SetStatus(couldnt_open(&path, &app.local_cwd)));
@@ -968,8 +965,11 @@ pub(crate) fn disconnect_session(app: &mut AppState, runtime: &mut Runtime) {
     reduce(app, Action::CancelPrompt);
     let parked = take_parked(&runtime.park);
     let handle = runtime.handle.take();
+    let replaced = runtime.replaced.take();
+    runtime.pending_replace = None;
     spawn_disconnect(handle);
     spawn_disconnect(parked);
+    spawn_disconnect(replaced);
     reduce(app, Action::Disconnect);
     reduce(
         app,
@@ -1016,15 +1016,57 @@ pub(crate) fn connect_off_thread(app: &mut AppState, runtime: &mut Runtime, info
     }
 
     if app.connected || runtime.handle.is_some() {
-        disconnect_session(app, runtime);
+        runtime.pending_replace = Some(info);
+        reduce(
+            app,
+            Action::ShowChoicePrompt(ChoicePromptKind::ReplaceSession),
+        );
+        let live = app
+            .active_connection
+            .as_ref()
+            .map(dd_ftp_core::live_connection_label)
+            .unwrap_or_else(|| "the current session".to_string());
+        reduce(
+            app,
+            Action::SetStatus(format!(
+                "Replace {live}? The current session stays until the new listing succeeds."
+            )),
+        );
+        return;
     }
-    let leftover_workers = runtime.worker_active_count > 0
-        || !app.queue.active.is_empty()
-        || !runtime.worker_handles.is_empty();
-    if leftover_workers {
-        bump_generation_drop_workers(app, runtime);
+    start_connect_attempt(app, runtime, info, false);
+}
+
+pub(crate) fn begin_pending_replace(app: &mut AppState, runtime: &mut Runtime) {
+    let Some(info) = runtime.pending_replace.take() else {
+        return;
+    };
+    if io_busy(runtime) {
+        runtime.pending_replace = Some(info);
+        return;
+    }
+    start_connect_attempt(app, runtime, info, true);
+}
+
+fn start_connect_attempt(
+    app: &mut AppState,
+    runtime: &mut Runtime,
+    info: ConnectionInfo,
+    replacing: bool,
+) {
+    if replacing {
+        runtime.replaced = runtime.handle.take();
+        runtime.generation = runtime.generation.wrapping_add(1);
+        clear_scan_state(runtime);
     } else {
-        bump_generation(runtime);
+        let leftover_workers = runtime.worker_active_count > 0
+            || !app.queue.active.is_empty()
+            || !runtime.worker_handles.is_empty();
+        if leftover_workers {
+            bump_generation_drop_workers(app, runtime);
+        } else {
+            bump_generation(runtime);
+        }
     }
     let gen = runtime.generation;
     runtime.in_flight = Some(InFlight::Connect { generation: gen });
@@ -1050,6 +1092,36 @@ pub(crate) fn connect_off_thread(app: &mut AppState, runtime: &mut Runtime, info
             result,
         });
     });
+}
+
+fn finish_connected(
+    app: &mut AppState,
+    runtime: &mut Runtime,
+    info: ConnectionInfo,
+    handle: SessionHandle,
+    entries: Vec<dd_ftp_core::FileEntry>,
+    pending_cwd: Option<String>,
+) {
+    if let Some(previous) = runtime.replaced.take() {
+        spawn_disconnect(Some(previous));
+    }
+    runtime.handle = Some(handle);
+    if let Some(cwd) = pending_cwd {
+        app.remote_cwd = cwd;
+    }
+    reduce(app, Action::SetConnected(true));
+    reduce(
+        app,
+        Action::SetRemoteEntries {
+            entries,
+            select: SelectPolicy::Reset,
+        },
+    );
+    app.active_connection = Some(info.clone());
+    reduce(
+        app,
+        Action::SetStatus(connected_status(&info, &app.remote_cwd)),
+    );
 }
 
 async fn connect_task(

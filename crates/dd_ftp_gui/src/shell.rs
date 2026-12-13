@@ -10,13 +10,13 @@ use std::time::{Duration, Instant, SystemTime};
 use dd_ftp_app::compare::{classify_compare_indexed, index_by_name};
 use dd_ftp_app::{
     OverwritePolicy, PendingFile, SettingsField, SortKey, TextField, WORKER_MAX_CONCURRENCY_LIMIT,
-    WalkRoot, clamp_worker_concurrency, cmp_file_entries, destination_name_taken, is_dot_or_dotdot,
-    is_public_key_name, parse_octal_mode,
+    WalkRoot, child_between, clamp_worker_concurrency, cmp_file_entries, destination_name_taken,
+    format_modified, format_size, is_dot_or_dotdot, is_public_key_name, parse_octal_mode,
 };
 use dd_ftp_core::{
     COPIED_SOURCE_RETAINED, ConnectionInfo, EntryKind, FileEntry, Protocol, SourceDelete,
     TransferDirection, TransferJob, TransferStatus, delete_local_source, is_source_retained,
-    reconnect_offer, retry_status,
+    live_connection_label, reconnect_offer, retry_status,
 };
 use dd_ftp_transfer::{RetryPick, TransferQueue};
 use uuid::Uuid;
@@ -298,6 +298,7 @@ pub struct Shell {
     quit_runtime: bool,
     pub quit: bool,
     confirm_quit: bool,
+    confirm_replace: Option<ConnectionInfo>,
     pub transfer_active: bool,
     local_cwd: PathBuf,
     entries: Vec<LocalEntry>,
@@ -400,6 +401,7 @@ pub struct Shell {
     field_drag: Option<FieldDrag>,
     remote_marks: HashSet<String>,
     active_connection: Option<ConnectionInfo>,
+    pending_identity: Option<ConnectionInfo>,
     fs_ok: Option<String>,
     fs_delete: bool,
     pending_delete: VecDeque<PendingDelete>,
@@ -415,6 +417,8 @@ pub struct Shell {
     prefer_remote: Option<String>,
     #[cfg(test)]
     test_editor: Option<files::TestEditor>,
+    #[cfg(test)]
+    pub last_revealed: Option<(PointerList, usize)>,
 }
 
 impl Shell {
@@ -430,6 +434,7 @@ impl Shell {
             quit_runtime: opts.quit_runtime,
             quit: false,
             confirm_quit: false,
+            confirm_replace: None,
             transfer_active: false,
             local_cwd: opts.local_cwd.clone(),
             entries: Vec::new(),
@@ -531,6 +536,7 @@ impl Shell {
             field_drag: None,
             remote_marks: HashSet::new(),
             active_connection: None,
+            pending_identity: None,
             fs_ok: None,
             fs_delete: false,
             pending_delete: VecDeque::new(),
@@ -545,6 +551,8 @@ impl Shell {
             prefer_remote: None,
             #[cfg(test)]
             test_editor: None,
+            #[cfg(test)]
+            last_revealed: None,
         };
         shell.follow_stamp = ldnddev_theme::follow_stamp(&shell.omarchy);
         if opts.load_user_sites {
@@ -743,6 +751,10 @@ impl Shell {
         if path == self.local_cwd {
             return;
         }
+        let child = child_between(
+            &self.local_cwd.display().to_string(),
+            &path.display().to_string(),
+        );
         match listing::list_dir(&path) {
             Ok(entries) => {
                 self.local_cwd = path;
@@ -752,7 +764,8 @@ impl Shell {
                 if matches!(self.nav_retry, Some(NavRetry::Local(_))) {
                     self.nav_retry = None;
                 }
-                self.reselect(None);
+                self.reselect(child);
+                self.reveal(PointerList::Local);
                 self.status = format!("Local cwd: {}", self.local_cwd.display());
             }
             Err(_) => {
@@ -799,7 +812,15 @@ impl Shell {
         match listing::segment_action(&segments, index, double) {
             Some(SegmentAction::Parent) => self.parent_remote(cx),
             Some(SegmentAction::Goto(target)) if target != self.remote_cwd => {
-                self.request_remote_list(target, Reselect::Reset, true, cx);
+                let child = child_between(&self.remote_cwd, &target);
+                let select = if child.is_some() {
+                    self.prefer_remote = child;
+                    Reselect::KeepName
+                } else {
+                    self.prefer_remote = None;
+                    Reselect::Reset
+                };
+                self.request_remote_list(target, select, true, cx);
             }
             Some(SegmentAction::Goto(_)) | None => {}
         }
@@ -819,6 +840,7 @@ impl Shell {
     fn modal_blocks_pointer(&self) -> bool {
         self.settings_open
             || self.confirm_quit
+            || self.confirm_replace.is_some()
             || self.confirm_delete.is_some()
             || self.file_prompt.is_some()
             || self.overwrite.is_some()
@@ -1089,6 +1111,7 @@ impl Shell {
         } else {
             self.queue_index = (self.queue_index + 1).min(len - 1);
         }
+        self.reveal(PointerList::Queue);
     }
 
     fn compare_badges(&self) -> HashMap<String, &'static str> {
@@ -1112,12 +1135,22 @@ impl Shell {
         badges
     }
 
-    fn reveal(&self, list: PointerList) {
+    fn reveal(&mut self, list: PointerList) {
+        let index = match list {
+            PointerList::Local => self.local_index,
+            PointerList::Remote => self.remote_index,
+            PointerList::Queue => self.queue_index,
+            PointerList::Help | PointerList::KeyPicker => return,
+        };
         match list {
-            PointerList::Local => self.local_scroll.scroll_to_item(self.local_index),
-            PointerList::Remote => self.remote_scroll.scroll_to_item(self.remote_index),
-            PointerList::Queue => self.queue_scroll.scroll_to_item(self.queue_index),
+            PointerList::Local => self.local_scroll.scroll_to_item(index),
+            PointerList::Remote => self.remote_scroll.scroll_to_item(index),
+            PointerList::Queue => self.queue_scroll.scroll_to_item(index),
             PointerList::Help | PointerList::KeyPicker => {}
+        }
+        #[cfg(test)]
+        {
+            self.last_revealed = Some((list, index));
         }
     }
 
@@ -1329,9 +1362,6 @@ impl Shell {
     }
 
     fn start_connect_info(&mut self, info: ConnectionInfo, cx: &mut Context<Self>) {
-        if self.host_key.is_some() || self.connected {
-            self.disconnect_session();
-        }
         if info.name.trim().is_empty() {
             self.reject("Connect failed: label/name is required");
             return;
@@ -1348,18 +1378,44 @@ impl Shell {
             self.reject("Connect failed: port must be > 0");
             return;
         }
+        if self.host_key.is_some() {
+            self.reject("Finish the host key prompt first");
+            return;
+        }
+        if self.connected {
+            let live = self.live_label();
+            self.confirm_replace = Some(info);
+            self.status = format!(
+                "Replace {live}? The current session stays until the new listing succeeds."
+            );
+            return;
+        }
+        self.begin_connect(info, cx);
+    }
+
+    fn begin_connect(&mut self, info: ConnectionInfo, cx: &mut Context<Self>) {
         let path = session::normalize_remote(&info.initial_path);
         let generation = self.bump_generation();
-        self.active_connection = Some(info.clone());
-        self.connect_view = Some(ConnectView {
-            host: info.host.clone(),
-            username: info.username.clone(),
-            protocol: info.protocol,
-        });
+        self.pending_identity = Some(info.clone());
         self.busy_reason = Some("busy: connecting".to_string());
         self.inflight = Some(InFlight::Connect);
         self.session.connect(generation, info, path);
         self.arm_busy(cx);
+    }
+
+    fn live_label(&self) -> String {
+        self.active_connection
+            .as_ref()
+            .map(live_connection_label)
+            .unwrap_or_else(|| "disconnected".to_string())
+    }
+
+    fn connect_button_label(&self) -> &'static str {
+        if self.connected {
+            "Disconnect"
+        } else {
+            "Connect"
+        }
     }
 
     fn disconnect_session(&mut self) {
@@ -1386,6 +1442,8 @@ impl Shell {
         self.prefer_remote = None;
         self.edit_relist = false;
         self.edit_recheck_pending = false;
+        self.confirm_replace = None;
+        self.pending_identity = None;
         self.edit = None;
         self.editor_rx = None;
         self.stop_transfers();
@@ -1484,6 +1542,14 @@ impl Shell {
                 self.inflight = None;
                 self.busy_reason = None;
                 self.host_key = None;
+                if let Some(info) = self.pending_identity.take() {
+                    self.connect_view = Some(ConnectView {
+                        host: info.host.clone(),
+                        username: info.username.clone(),
+                        protocol: info.protocol,
+                    });
+                    self.active_connection = Some(info);
+                }
                 self.connected = true;
                 self.remote_cwd = path;
                 self.finish_remote_list(entries, Reselect::Reset);
@@ -1533,6 +1599,7 @@ impl Shell {
                 if generation != self.generation {
                     return;
                 }
+                let replacing = self.pending_identity.take().is_some() && self.connected;
                 let list_path = match &self.inflight {
                     Some(InFlight::List { path }) => Some(path.clone()),
                     _ => None,
@@ -1544,6 +1611,15 @@ impl Shell {
                 self.busy_reason = None;
                 self.host_key = None;
                 self.list_ok_status = None;
+                if replacing {
+                    self.status = message.clone();
+                    self.push_toast(message);
+                    self.resume_edit_recheck();
+                    return;
+                }
+                if list_path.is_some() {
+                    self.prefer_remote = None;
+                }
                 if !self.connected {
                     self.remote_entries.clear();
                     self.remote_index = 0;
@@ -1668,6 +1744,7 @@ impl Shell {
         if self.remote_index >= rows.len() {
             self.remote_index = 0;
         }
+        self.reveal(PointerList::Remote);
     }
 
     fn remote_rows(&self) -> Vec<FileEntry> {
@@ -1731,7 +1808,15 @@ impl Shell {
                 return;
             }
         };
-        self.request_remote_list(next, Reselect::Reset, true, cx);
+        let child = child_between(&self.remote_cwd, &next);
+        let select = if child.is_some() {
+            self.prefer_remote = child;
+            Reselect::KeepName
+        } else {
+            self.prefer_remote = None;
+            Reselect::Reset
+        };
+        self.request_remote_list(next, select, true, cx);
     }
 
     fn parent_remote(&mut self, cx: &mut Context<Self>) {
@@ -1742,7 +1827,8 @@ impl Shell {
         if next == self.remote_cwd {
             return;
         }
-        self.request_remote_list(next, Reselect::Reset, true, cx);
+        self.prefer_remote = dd_ftp_app::remote_leaf(&self.remote_cwd);
+        self.request_remote_list(next, Reselect::KeepName, true, cx);
     }
 
     fn refresh_remote(&mut self, cx: &mut Context<Self>) {
@@ -1767,6 +1853,7 @@ impl Shell {
         } else {
             self.remote_index = (self.remote_index + 1).min(len - 1);
         }
+        self.reveal(PointerList::Remote);
     }
 
     fn host_key_key(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -2612,21 +2699,31 @@ impl Shell {
         match key {
             "up" | "k" if key != "k" || self.gui.vim_keys => {
                 self.queue_index = self.queue_index.saturating_sub(1);
+                self.reveal(PointerList::Queue);
             }
             "down" | "j" if key != "j" || self.gui.vim_keys => {
                 if len > 0 {
                     self.queue_index = (self.queue_index + 1).min(len - 1);
                 }
+                self.reveal(PointerList::Queue);
             }
-            "home" => self.queue_index = 0,
-            "end" => self.queue_index = len.saturating_sub(1),
+            "home" => {
+                self.queue_index = 0;
+                self.reveal(PointerList::Queue);
+            }
+            "end" => {
+                self.queue_index = len.saturating_sub(1);
+                self.reveal(PointerList::Queue);
+            }
             "pageup" | "page-up" => {
                 self.queue_index = self.queue_index.saturating_sub(LOCAL_PAGE);
+                self.reveal(PointerList::Queue);
             }
             "pagedown" | "page-down" => {
                 if len > 0 {
                     self.queue_index = (self.queue_index + LOCAL_PAGE).min(len - 1);
                 }
+                self.reveal(PointerList::Queue);
             }
             "x" | "delete" => self.cancel_highlighted(),
             "shift-a" => self.retry_picked(RetryPick::All),
@@ -2887,6 +2984,20 @@ impl Shell {
             match key.as_str() {
                 "enter" | "y" => self.delete_confirmed_bookmark(),
                 "escape" | "n" => self.confirm_delete = None,
+                _ => {}
+            }
+            return;
+        }
+        if let Some(info) = self.confirm_replace.clone() {
+            match key.as_str() {
+                "enter" | "y" => {
+                    self.confirm_replace = None;
+                    self.begin_connect(info, cx);
+                }
+                "escape" | "n" => {
+                    self.confirm_replace = None;
+                    self.status = "Replacement cancelled".to_string();
+                }
                 _ => {}
             }
             return;
@@ -3212,15 +3323,18 @@ impl Shell {
         } else {
             self.local_index = (self.local_index + 1).min(len - 1);
         }
+        self.reveal(PointerList::Local);
     }
 
     fn jump_local(&mut self, index: usize) {
         let len = self.visible_entries().len();
         if len == 0 {
             self.local_index = 0;
+            self.reveal(PointerList::Local);
             return;
         }
         self.local_index = index.min(len - 1);
+        self.reveal(PointerList::Local);
     }
 
     fn toggle_mark(&mut self) {
@@ -4279,6 +4393,16 @@ impl Shell {
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push("dd_ftp".to_string());
+        lines.push(format!("live:{}", self.live_label()));
+        lines.push(format!("button:{}", self.connect_button_label()));
+        lines.push(format!("local-index:{}", self.local_index));
+        lines.push(format!("pane:{:?}", self.pane));
+        lines.push(format!("marks:{}", self.marks.len()));
+        lines.push(format!("remote-marks:{}", self.remote_marks.len()));
+        #[cfg(test)]
+        if let Some((list, index)) = self.last_revealed {
+            lines.push(format!("reveal:{list:?}:{index}"));
+        }
         if let Some(busy) = self.header_busy_text() {
             lines.push(busy);
         }
@@ -4395,6 +4519,9 @@ impl Shell {
         }
         if let Some(name) = &self.confirm_delete {
             lines.push(format!("confirm:delete {name}"));
+        }
+        if self.confirm_replace.is_some() {
+            lines.push(format!("confirm:replace {}", self.live_label()));
         }
         lines.push(format!(
             "queue:pending={} active={} failed={} completed={} workers={}",
@@ -5549,7 +5676,8 @@ impl Render for Shell {
         let footer = self.footer_text();
         let busy = self.header_busy_text();
         let badges = self.compare_badges();
-        let entries: Vec<(usize, String, bool)> = self
+        let local_focused = self.pane == Pane::Local;
+        let entries: Vec<ListedRow> = self
             .visible_entries()
             .into_iter()
             .enumerate()
@@ -5563,24 +5691,32 @@ impl Render for Shell {
                     .get(&entry.name)
                     .map(|label| format!("{label} "))
                     .unwrap_or_default();
-                (
+                ListedRow {
                     index,
-                    format!(
-                        "{badge}{star}{}  {}  {}",
-                        entry.name,
-                        entry.size,
-                        entry.marker()
-                    ),
-                    index == self.local_index,
-                )
+                    pointer: local_focused && index == self.local_index,
+                    name: format!("{badge}{star}{}", entry.name),
+                    size: format_size(entry.size),
+                    modified: format_modified(entry.modified),
+                    kind: entry.marker().to_string(),
+                    selected: index == self.local_index,
+                }
             })
             .collect();
         let path_segments = listing::split_local_path(&self.local_cwd);
-        let sort_label = format!(
-            "Local  {} {}",
-            self.sort_key.label(),
-            if self.sort_asc { "asc" } else { "desc" }
-        );
+        let marked = self.marks.len();
+        let sort_label = if marked > 0 {
+            format!(
+                "Local  {} {}  {marked} marked",
+                self.sort_key.label(),
+                if self.sort_asc { "asc" } else { "desc" }
+            )
+        } else {
+            format!(
+                "Local  {} {}",
+                self.sort_key.label(),
+                if self.sort_asc { "asc" } else { "desc" }
+            )
+        };
         let filter_label = if self.filter_open {
             format!("Filter: {}_", self.filter_pattern)
         } else if self.filter_pattern.is_empty() {
@@ -5615,14 +5751,21 @@ impl Render for Shell {
         let key = self.private_key.value.clone();
         let path_field = self.path.value.clone();
         let protocol = protocol_label(self.protocol).to_string();
-        let cwd = self.local_cwd.display().to_string();
+        let remote_marked = self.remote_marks.len();
         let remote_title = if self.connected {
-            format!("Remote  {}", self.remote_cwd)
+            if remote_marked > 0 {
+                format!("Remote  {}  {remote_marked} marked", self.remote_cwd)
+            } else {
+                format!("Remote  {}", self.remote_cwd)
+            }
+        } else if remote_marked > 0 {
+            format!("Remote  disconnected  {remote_marked} marked")
         } else {
             "Remote  disconnected".to_string()
         };
         let remote_segments = listing::split_remote_path(&self.remote_cwd);
-        let remote_rows: Vec<(usize, String, bool)> = self
+        let remote_focused = self.pane == Pane::Remote;
+        let remote_rows: Vec<ListedRow> = self
             .remote_rows()
             .into_iter()
             .enumerate()
@@ -5640,11 +5783,15 @@ impl Render for Shell {
                     .get(&entry.name)
                     .map(|label| format!("{label} "))
                     .unwrap_or_default();
-                (
+                ListedRow {
                     index,
-                    format!("{badge}{star}{}  {}  {kind}", entry.name, entry.size),
-                    index == self.remote_index,
-                )
+                    pointer: remote_focused && index == self.remote_index,
+                    name: format!("{badge}{star}{}", entry.name),
+                    size: format_size(entry.size),
+                    modified: format_modified(entry.modified),
+                    kind: kind.to_string(),
+                    selected: index == self.remote_index,
+                }
             })
             .collect();
         let remote_scroll = self.remote_scroll.clone();
@@ -5728,6 +5875,8 @@ impl Render for Shell {
         let local_scroll = self.local_scroll.clone();
         let queue_scroll = self.queue_scroll.clone();
         let pane = self.pane;
+        let live = self.live_label();
+        let button_label = self.connect_button_label();
 
         let mut list = div()
             .id("local-list")
@@ -5743,7 +5892,9 @@ impl Render for Shell {
                 cx.stop_propagation();
                 cx.notify();
             }));
-        for (index, label, on) in entries {
+        for entry in &entries {
+            let index = entry.index;
+            let on = entry.selected;
             list = list.child(
                 div()
                     .id(("local-row", index))
@@ -5754,7 +5905,7 @@ impl Render for Shell {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .cursor_pointer()
-                    .when(on && pane == Pane::Local, |row| row.bg(paint.selected))
+                    .when(on && pane == Pane::Local, |row| row.bg(paint.row))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
@@ -5769,7 +5920,7 @@ impl Render for Shell {
                             cx.notify();
                         }),
                     )
-                    .child(label),
+                    .child(name_size_modified(entry, paint)),
             );
         }
 
@@ -5848,7 +5999,7 @@ impl Render for Shell {
             .bg(paint.base)
             .text_color(paint.text)
             .text_size(px(13.0))
-            .child(header_bar(&cwd, busy.as_deref(), paint))
+            .child(header_bar(&live, busy.as_deref(), paint))
             .child(
                 div()
                     .flex_1()
@@ -5864,7 +6015,11 @@ impl Render for Shell {
                             .flex()
                             .flex_col()
                             .border_r_1()
-                            .border_color(paint.border)
+                            .border_color(if pane == Pane::Local {
+                                paint.active
+                            } else {
+                                paint.border
+                            })
                             .child(local_path_bar(cx, &path_segments, &sort_label, row, paint))
                             .when(!filter_label.is_empty(), |column| {
                                 column.child(
@@ -5877,6 +6032,7 @@ impl Render for Shell {
                                         .child(filter_label.clone()),
                                 )
                             })
+                            .child(column_header(row, paint))
                             .child(
                                 div()
                                     .flex_1()
@@ -5936,6 +6092,7 @@ impl Render for Shell {
                                     protocol: &protocol,
                                     path: &path_field,
                                 },
+                                button_label,
                                 row,
                                 paint,
                                 pane,
@@ -6116,18 +6273,41 @@ struct Paint {
     secondary: gpui::Hsla,
     border: gpui::Hsla,
     selected: gpui::Hsla,
+    /// Row fill that stays distinct from the pane it sits on.
+    row: gpui::Hsla,
+    active: gpui::Hsla,
     raised: gpui::Hsla,
 }
 
 fn paint_of(palette: &Palette) -> Paint {
+    let base = rgb_key(palette, "base_background", Rgb::new(0x11, 0x11, 0x18));
+    let panel = rgb_key(palette, "body_background", Rgb::new(0x16, 0x16, 0x20));
+    let selected = rgb_key(palette, "selected_background", Rgb::new(0x20, 0x60, 0xA0));
     Paint {
-        base: hsla_key(palette, "base_background", Rgb::new(0x11, 0x11, 0x18)),
-        panel: hsla_key(palette, "body_background", Rgb::new(0x16, 0x16, 0x20)),
+        base: hsla(base),
+        panel: hsla(panel),
         text: hsla_key(palette, "text_primary", Rgb::new(0xF5, 0xF6, 0xF7)),
         secondary: hsla_key(palette, "text_secondary", Rgb::new(0xB0, 0xB4, 0xBA)),
         border: hsla_key(palette, "border_default", Rgb::new(0x3A, 0x3A, 0x44)),
-        selected: hsla_key(palette, "selected_background", Rgb::new(0x20, 0x60, 0xA0)),
+        selected: hsla(selected),
+        row: hsla(distinct_row(base, panel, selected)),
+        active: hsla_key(palette, "border_active", Rgb::new(0x64, 0xB4, 0xF5)),
         raised: hsla_key(palette, "modal_background", Rgb::new(0x1C, 0x1C, 0x28)),
+    }
+}
+
+fn rgb_key(palette: &Palette, key: &str, fallback: Rgb) -> Rgb {
+    palette.get(key).unwrap_or(fallback)
+}
+
+/// Use the other pane fill when the theme's selected color matches one of them.
+fn distinct_row(base: Rgb, body: Rgb, selected: Rgb) -> Rgb {
+    if selected == base && body != base {
+        body
+    } else if selected == body {
+        base
+    } else {
+        selected
     }
 }
 
@@ -6191,7 +6371,7 @@ fn local_path_bar(
     bar
 }
 
-fn header_bar(cwd: &str, busy: Option<&str>, paint: Paint) -> gpui::Div {
+fn header_bar(identity: &str, busy: Option<&str>, paint: Paint) -> gpui::Div {
     let mut bar = div()
         .h(px(CHROME_PX))
         .px(px(8.0))
@@ -6211,8 +6391,86 @@ fn header_bar(cwd: &str, busy: Option<&str>, paint: Paint) -> gpui::Div {
             .text_color(paint.secondary)
             .overflow_hidden()
             .whitespace_nowrap()
-            .child(cwd.to_string()),
+            .child(identity.to_string()),
     )
+}
+
+struct ListedRow {
+    index: usize,
+    pointer: bool,
+    name: String,
+    size: String,
+    modified: String,
+    kind: String,
+    selected: bool,
+}
+
+fn name_size_modified(row: &ListedRow, paint: Paint) -> gpui::Div {
+    let prefix = if row.pointer { "▶ " } else { "  " };
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(format!("{prefix}{}", row.name)),
+        )
+        .child(
+            div()
+                .w(px(56.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .flex()
+                .justify_end()
+                .text_color(paint.secondary)
+                .child(row.size.clone()),
+        )
+        .child(
+            div()
+                .w(px(132.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(paint.secondary)
+                .child(row.modified.clone()),
+        )
+        .child(
+            div()
+                .w(px(36.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(paint.secondary)
+                .child(row.kind.clone()),
+        )
+}
+
+fn column_header(row_h: f32, paint: Paint) -> gpui::Div {
+    let header = ListedRow {
+        index: 0,
+        pointer: false,
+        name: "Name".to_string(),
+        size: "Size".to_string(),
+        modified: "Modified".to_string(),
+        kind: String::new(),
+        selected: false,
+    };
+    div()
+        .h(px(row_h))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .font_weight(FontWeight::BOLD)
+        .text_color(paint.secondary)
+        .border_b_1()
+        .border_color(paint.border)
+        .child(name_size_modified(&header, paint))
 }
 
 struct ConnectFields<'a> {
@@ -6229,6 +6487,7 @@ struct ConnectFields<'a> {
 fn connect_form(
     cx: &mut Context<Shell>,
     fields: &ConnectFields<'_>,
+    button: &str,
     row: f32,
     paint: Paint,
     pane: Pane,
@@ -6323,9 +6582,9 @@ fn connect_form(
                 .justify_center()
                 .cursor_pointer()
                 .bg(paint.selected)
-                .child("Connect")
+                .child(button.to_string())
                 .on_click(cx.listener(|shell, _: &ClickEvent, _, cx| {
-                    shell.connect(cx);
+                    shell.connect_or_disconnect(cx);
                     cx.stop_propagation();
                     cx.notify();
                 })),
@@ -6384,7 +6643,7 @@ fn field_row(
 struct RemoteColumn<'a> {
     title: &'a str,
     segments: &'a [listing::PathSegment],
-    rows: &'a [(usize, String, bool)],
+    rows: &'a [ListedRow],
     row_h: f32,
     paint: Paint,
     pane: Pane,
@@ -6426,8 +6685,9 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
                 .child("Disconnected"),
         );
     }
-    for (index, label, on) in rows {
-        let index = *index;
+    for row_entry in rows {
+        let index = row_entry.index;
+        let on = row_entry.selected;
         list = list.child(
             div()
                 .id(("remote-row", index))
@@ -6438,7 +6698,7 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .when(*on && pane == Pane::Remote, |row| row.bg(paint.selected))
+                .when(on && pane == Pane::Remote, |row| row.bg(paint.row))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
@@ -6453,7 +6713,7 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
                         cx.notify();
                     }),
                 )
-                .child(label.clone()),
+                .child(name_size_modified(row_entry, paint)),
         );
     }
     div()
@@ -6463,7 +6723,11 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
         .flex()
         .flex_col()
         .border_r_1()
-        .border_color(paint.border)
+        .border_color(if pane == Pane::Remote {
+            paint.active
+        } else {
+            paint.border
+        })
         .child(remote_path_bar(cx, segments, row, paint))
         .child(
             div()
@@ -6474,6 +6738,7 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
                 .font_weight(FontWeight::BOLD)
                 .child(title.to_string()),
         )
+        .child(column_header(row, paint))
         .child(
             div()
                 .flex_1()
@@ -6620,7 +6885,7 @@ fn queue_strip(
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .when(*on && pane == Pane::Queue, |row| row.bg(paint.selected))
+                .when(*on && pane == Pane::Queue, |row| row.bg(paint.row))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
@@ -6643,7 +6908,11 @@ fn queue_strip(
         .flex()
         .flex_col()
         .border_t_1()
-        .border_color(paint.border)
+        .border_color(if pane == Pane::Queue {
+            paint.active
+        } else {
+            paint.border
+        })
         .bg(paint.panel)
         .child(
             div()
@@ -7380,4 +7649,20 @@ fn chord(event: &KeyDownEvent) -> String {
     }
     parts.push(event.keystroke.key.to_ascii_lowercase());
     parts.join("-")
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+
+    #[test]
+    fn distinct_row_uses_the_other_fill_when_selected_matches() {
+        let base = Rgb::new(0x0f, 0x11, 0x14);
+        let body = Rgb::new(0x2a, 0x2d, 0x31);
+        assert_eq!(distinct_row(base, body, base), body);
+        assert_eq!(distinct_row(base, body, body), base);
+        let picked = Rgb::new(0x3a, 0x44, 0x50);
+        assert_eq!(distinct_row(base, body, picked), picked);
+        assert_eq!(distinct_row(base, base, base), base);
+    }
 }

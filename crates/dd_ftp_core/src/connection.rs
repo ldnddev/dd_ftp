@@ -36,6 +36,19 @@ impl std::fmt::Debug for ConnectionInfo {
     }
 }
 
+/// Account, host, port, and protocol for the live session.
+///
+/// The bookmark name is display-only and is not included. Plain FTP uses the
+/// words `FTP unencrypted`. The password is never included.
+pub fn live_connection_label(info: &ConnectionInfo) -> String {
+    let protocol = match info.protocol {
+        Protocol::Sftp => "SFTP",
+        Protocol::Ftps => "FTPS",
+        Protocol::Ftp => "FTP unencrypted",
+    };
+    format!("{}@{}:{} {protocol}", info.username, info.host, info.port)
+}
+
 impl Default for ConnectionInfo {
     fn default() -> Self {
         Self {
@@ -64,5 +77,28 @@ mod tests {
         let rendered = format!("{info:?}");
         assert!(!rendered.contains("s3cret-value"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn live_label_names_the_account_and_warns_for_plain_ftp() {
+        let ftp = ConnectionInfo {
+            name: "Bookmark only".into(),
+            host: "files.example".into(),
+            port: 21,
+            protocol: Protocol::Ftp,
+            username: "ada".into(),
+            password: Some("s3cret-value".into()),
+            ..ConnectionInfo::default()
+        };
+        let label = live_connection_label(&ftp);
+        assert_eq!(label, "ada@files.example:21 FTP unencrypted");
+        assert!(!label.contains("Bookmark"));
+        assert!(!label.contains("s3cret-value"));
+        let sftp = ConnectionInfo {
+            protocol: Protocol::Sftp,
+            port: 22,
+            ..ftp
+        };
+        assert_eq!(live_connection_label(&sftp), "ada@files.example:22 SFTP");
     }
 }

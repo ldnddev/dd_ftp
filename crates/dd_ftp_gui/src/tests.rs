@@ -2378,3 +2378,215 @@ fn focus_local_name(shell: &mut Shell, cx: &mut gpui::Context<Shell>, name: &str
     }
     panic!("no local row {name}\n{}", shell.visible_text());
 }
+
+#[gpui::test]
+fn end_reveals_the_last_row_at_either_density(cx: &mut TestAppContext) {
+    for density in ["comfortable", "compact"] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("many");
+        std::fs::create_dir_all(&folder).unwrap();
+        for index in 0..100 {
+            std::fs::write(folder.join(format!("f{index:03}")), b"x").unwrap();
+        }
+        std::fs::write(
+            dir.path().join("gui.json"),
+            format!(r#"{{"density":"{density}"}}"#),
+        )
+        .unwrap();
+        let shell = mount(
+            cx,
+            ShellOptions {
+                local_cwd: folder,
+                ..opts(dir.path())
+            },
+        );
+        shell.update(cx, |shell, cx| {
+            shell.handle_key("end", cx);
+            let text = shell.visible_text();
+            assert!(text.contains("reveal:Local:101"), "{density} {text}");
+            assert!(text.contains("local-index:101"), "{density} {text}");
+            assert!(text.contains("pane:Local"), "{density} {text}");
+            assert!(text.contains(">  f099"), "{density} {text}");
+            shell.handle_key("space", cx);
+            let marked = shell.visible_text();
+            assert!(marked.contains("marks:1"), "{density} {marked}");
+            shell.handle_key("tab", cx);
+            let text = shell.visible_text();
+            assert!(text.contains("pane:Remote"), "{density} {text}");
+            assert!(text.contains("local-index:101"), "{density} {text}");
+            assert!(text.contains("reveal:Local:101"), "{density} {text}");
+        });
+    }
+}
+
+#[gpui::test]
+fn moving_up_selects_the_directory_just_left(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let leaf = dir.path().join("a").join("b").join("c");
+    std::fs::create_dir_all(&leaf).unwrap();
+    let shell = mount(
+        cx,
+        ShellOptions {
+            local_cwd: leaf,
+            ..opts(dir.path())
+        },
+    );
+    shell.update(cx, |shell, cx| {
+        shell.handle_key("h", cx);
+        let text = shell.visible_text();
+        assert!(text.contains(">  c  "), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("local:") && line.ends_with("/b")),
+            "{text}"
+        );
+        shell.handle_key("h", cx);
+        let text = shell.visible_text();
+        assert!(text.contains(">  b  "), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("local:") && line.ends_with("/a")),
+            "{text}"
+        );
+        shell.handle_key("h", cx);
+        let text = shell.visible_text();
+        assert!(text.contains(">  a  "), "{text}");
+        let local = text
+            .lines()
+            .find(|line| line.starts_with("local:"))
+            .unwrap_or("");
+        assert!(!local.ends_with("/a"), "{text}");
+        assert!(!local.ends_with("/b"), "{text}");
+        assert!(!local.ends_with("/c"), "{text}");
+    });
+}
+
+#[gpui::test]
+fn replace_keeps_the_live_session_until_the_new_listing_succeeds(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = opts(dir.path());
+    options.backend =
+        crate::session::Backend::fake(sample_tree(crate::session::FakeHostKey::Trusted));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        let text = shell.visible_text();
+        assert!(text.contains("live:ada@files.example:22 SFTP"), "{text}");
+        assert!(text.contains("button:Disconnect"), "{text}");
+        assert!(text.contains("readme.txt"), "{text}");
+
+        shell.fill_quick_connect(&ConnectionInfo {
+            name: "Other".into(),
+            host: "other.example".into(),
+            port: 22,
+            protocol: Protocol::Sftp,
+            username: "ada".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/missing".into(),
+        });
+        let edited = shell.visible_text();
+        assert!(
+            edited.contains("live:ada@files.example:22 SFTP"),
+            "{edited}"
+        );
+        assert!(edited.contains("other.example"), "{edited}");
+        assert!(!edited.contains("s3cret-value"), "{edited}");
+
+        for _ in 0..4 {
+            shell.handle_key("tab", cx);
+        }
+        assert!(
+            shell.visible_text().contains("pane:Host"),
+            "{}",
+            shell.visible_text()
+        );
+        shell.handle_key("enter", cx);
+        let asked = shell.visible_text();
+        assert!(
+            asked.contains("confirm:replace ada@files.example:22 SFTP"),
+            "{asked}"
+        );
+        assert!(asked.contains("readme.txt"), "{asked}");
+
+        shell.handle_key("n", cx);
+        let cancelled = shell.visible_text();
+        assert!(!cancelled.contains("confirm:replace"), "{cancelled}");
+        assert!(cancelled.contains("Replacement cancelled"), "{cancelled}");
+        assert!(cancelled.contains("readme.txt"), "{cancelled}");
+        assert!(
+            cancelled.contains("live:ada@files.example:22 SFTP"),
+            "{cancelled}"
+        );
+
+        shell.handle_key("enter", cx);
+        shell.handle_key("y", cx);
+        let pending = shell.visible_text();
+        assert!(
+            pending.contains("live:ada@files.example:22 SFTP"),
+            "{pending}"
+        );
+        assert!(!pending.contains("confirm:replace"), "{pending}");
+        let failed = until(shell, "failed reading remote path");
+        assert!(
+            failed.contains("live:ada@files.example:22 SFTP"),
+            "{failed}"
+        );
+        assert!(failed.contains("readme.txt"), "{failed}");
+        assert!(failed.contains("docs"), "{failed}");
+        assert!(!failed.contains("s3cret-value"), "{failed}");
+
+        shell.fill_quick_connect(&ConnectionInfo {
+            name: "Other".into(),
+            host: "other.example".into(),
+            port: 22,
+            protocol: Protocol::Sftp,
+            username: "ada".into(),
+            password: Some("s3cret-value".into()),
+            private_key: None,
+            initial_path: "/".into(),
+        });
+        shell.handle_key("enter", cx);
+        let asked = shell.visible_text();
+        assert!(
+            asked.contains("confirm:replace ada@files.example:22 SFTP"),
+            "{asked}"
+        );
+        shell.handle_key("y", cx);
+        let before = shell.visible_text();
+        assert!(
+            before.contains("live:ada@files.example:22 SFTP"),
+            "{before}"
+        );
+        let connected = until(shell, "Connected via SFTP to other.example");
+        assert!(
+            connected.contains("live:ada@other.example:22 SFTP"),
+            "{connected}"
+        );
+        assert!(connected.contains("readme.txt"), "{connected}");
+        assert!(!connected.contains("s3cret-value"), "{connected}");
+    });
+}
+
+#[gpui::test]
+fn plain_ftp_live_label_says_unencrypted(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = opts(dir.path());
+    options.backend =
+        crate::session::Backend::fake(sample_tree(crate::session::FakeHostKey::Trusted));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        let mut info = secret_form(Protocol::Ftp);
+        info.port = 21;
+        shell.fill_quick_connect(&info);
+        shell.handle_key("c", cx);
+        let text = until(shell, "Connected via FTP (unencrypted)");
+        assert!(text.contains("Connected via FTP (unencrypted)"), "{text}");
+        assert!(
+            text.contains("live:ada@files.example:21 FTP unencrypted"),
+            "{text}"
+        );
+        assert!(text.contains("button:Disconnect"), "{text}");
+        assert!(!text.contains("s3cret-value"), "{text}");
+    });
+}

@@ -40,7 +40,7 @@ colors:
   modal_labels: "#64B4F5"
   modal_text: "#F5F6F7"
 
-  selected_background: "#0F1114"
+  selected_background: "#3A4450"
 
   border_default: "#F5F6F7"
   border_active: "#64B4F5"

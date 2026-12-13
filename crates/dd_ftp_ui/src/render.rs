@@ -1,11 +1,11 @@
 use std::time::Duration;
 
 use dd_ftp_app::{
-    is_dot_or_dotdot, is_public_key_name, AppState, ChoicePromptKind, FocusPane, PromptKind,
-    QuickConnectField, SettingsField, TextPromptKind, ToastLevel, SETTINGS_HELP, SETTINGS_LAST,
-    SETTINGS_SESSION, SETTINGS_THEMES,
+    cell_width, fit_cells, format_size, is_dot_or_dotdot, is_public_key_name, AppState,
+    ChoicePromptKind, FocusPane, PromptKind, QuickConnectField, SettingsField, TextPromptKind,
+    ToastLevel, SETTINGS_HELP, SETTINGS_LAST, SETTINGS_SESSION, SETTINGS_THEMES,
 };
-use dd_ftp_core::{Protocol, TransferJob, TransferStatus};
+use dd_ftp_core::{live_connection_label, Protocol, TransferJob, TransferStatus};
 use dd_ftp_transfer::TransferQueue;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Margin, Rect},
@@ -154,13 +154,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
     let conn_label = app
         .active_connection
         .as_ref()
-        .map(|c| {
-            if c.name.trim().is_empty() {
-                format!(" {}@{}:{} ", c.username, c.host, c.port)
-            } else {
-                format!(" {} ", c.name)
-            }
-        })
+        .map(|info| format!(" {} ", live_connection_label(info)))
         .unwrap_or_else(|| " disconnected ".to_string());
 
     let tick_ms = busy_now_ms();
@@ -235,7 +229,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
     let local_visible = app.visible_local();
     let local_visible_len = local_visible.len();
     let local_row_width = panes[0].width.saturating_sub(4) as usize;
-    let local_cols = meta_columns(local_row_width.saturating_sub(6));
+    let local_cols = meta_columns(local_row_width);
     let compare_local = if app.show_compare {
         Some(index_by_name(&app.local_entries))
     } else {
@@ -246,21 +240,27 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
     } else {
         None
     };
+    let mut overflow_name = None;
     let local_items: Vec<ListItem> = local_visible
         .into_iter()
-        .map(|e| {
+        .enumerate()
+        .map(|(index, e)| {
             let badge = match (&compare_local, &compare_remote) {
                 (Some(local), Some(remote)) => classify_compare_indexed(&e.name, local, remote),
                 _ => None,
             };
-            file_list_item(
+            let (item, shortened) = file_list_item(
                 e,
                 local_row_width,
                 local_cols,
                 app.marked_local.contains(&e.path),
                 badge,
                 &t,
-            )
+            );
+            if shortened && app.focus == FocusPane::Local && index == app.selected_local {
+                overflow_name = Some(e.name.clone());
+            }
+            item
         })
         .collect();
     let remote_visible = if app.connected {
@@ -270,22 +270,27 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
     };
     let remote_visible_len = remote_visible.len();
     let remote_row_width = panes[1].width.saturating_sub(4) as usize;
-    let remote_cols = meta_columns(remote_row_width.saturating_sub(6));
+    let remote_cols = meta_columns(remote_row_width);
     let remote_items: Vec<ListItem> = remote_visible
         .into_iter()
-        .map(|e| {
+        .enumerate()
+        .map(|(index, e)| {
             let badge = match (&compare_local, &compare_remote) {
                 (Some(local), Some(remote)) => classify_compare_indexed(&e.name, local, remote),
                 _ => None,
             };
-            file_list_item(
+            let (item, shortened) = file_list_item(
                 e,
                 remote_row_width,
                 remote_cols,
                 app.marked_remote.contains(&e.path),
                 badge,
                 &t,
-            )
+            );
+            if shortened && app.focus == FocusPane::Remote && index == app.selected_remote {
+                overflow_name = Some(e.name.clone());
+            }
+            item
         })
         .collect();
 
@@ -573,8 +578,12 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
         app.mouse_pos,
     );
 
-    let footer_keys = Paragraph::new(footer_hint(app, status_area.width))
-        .style(Style::default().fg(t.text_secondary).bg(t.base_background));
+    let mut footer = footer_hint(app, status_area.width);
+    if let Some(name) = overflow_name {
+        footer = format!("{name}  {footer}");
+    }
+    let footer_keys =
+        Paragraph::new(footer).style(Style::default().fg(t.text_secondary).bg(t.base_background));
     frame.render_widget(footer_keys, status_area);
 
     if app.busy {
@@ -1216,6 +1225,29 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
                             )]),
                         ],
                     ),
+                    ChoicePromptKind::ReplaceSession => {
+                        let live = app
+                            .active_connection
+                            .as_ref()
+                            .map(live_connection_label)
+                            .unwrap_or_else(|| "the current session".to_string());
+                        (
+                            " Replace session ",
+                            vec![
+                                Line::from(vec![Span::styled(
+                                    format!(
+                                        "Replace {live}? The current session stays until the new listing succeeds."
+                                    ),
+                                    Style::default().fg(t.modal_labels),
+                                )]),
+                                Line::from(""),
+                                Line::from(vec![Span::styled(
+                                    "y confirm | n / Esc cancel",
+                                    Style::default().fg(t.warning),
+                                )]),
+                            ],
+                        )
+                    }
                     ChoicePromptKind::HostKey => {
                         let hk = app.host_key.as_ref();
                         let host = hk.map(|h| h.host.as_str()).unwrap_or("");
@@ -1480,8 +1512,11 @@ const SIZE_COL: usize = 5;
 const DATE_COL: usize = 16;
 const PERMS_COL: usize = 4;
 const META_GAP: usize = 2;
+const MIN_NAME: usize = 12;
+const NAME_LEAD: usize = 4;
 
-fn meta_columns(max_width: usize) -> MetaColumns {
+fn meta_columns(row_width: usize) -> MetaColumns {
+    let max_width = row_width.saturating_sub(MIN_NAME + NAME_LEAD);
     let size_w = META_GAP + SIZE_COL;
     let date_w = META_GAP + DATE_COL;
     let perms_w = META_GAP + PERMS_COL;
@@ -1519,7 +1554,7 @@ fn file_list_item(
     marked: bool,
     badge: Option<CompareBadge>,
     t: &Theme,
-) -> ListItem<'static> {
+) -> (ListItem<'static>, bool) {
     let color = match entry.kind {
         dd_ftp_core::EntryKind::Directory => t.folder,
         dd_ftp_core::EntryKind::Symlink => t.link,
@@ -1536,11 +1571,12 @@ fn file_list_item(
     };
     let mark = if marked { "*" } else { "" };
     let meta = entry_meta(entry, cols);
-    let meta_len = meta.chars().count();
-    let lead_len = badge_text.chars().count() + mark.chars().count() + prefix.chars().count();
+    let meta_len = cell_width(&meta);
+    let lead_len = cell_width(&badge_text) + cell_width(mark) + cell_width(prefix);
     let name_max = width.saturating_sub(lead_len + meta_len).max(1);
-    let name = shorten_middle(&entry.name, name_max);
-    let pad = width.saturating_sub(lead_len + name.chars().count() + meta_len);
+    let name = fit_cells(&entry.name, name_max);
+    let shortened = name != entry.name;
+    let pad = width.saturating_sub(lead_len + cell_width(&name) + meta_len);
     let padding = " ".repeat(pad);
 
     let badge_style = match badge {
@@ -1551,7 +1587,7 @@ fn file_list_item(
         None => Style::default(),
     };
 
-    ListItem::new(Line::from(vec![
+    let item = ListItem::new(Line::from(vec![
         Span::styled(badge_text, badge_style),
         Span::styled(mark.to_string(), Style::default().fg(t.text_active_focus)),
         Span::styled(format!("{prefix}{name}"), Style::default().fg(color)),
@@ -1559,7 +1595,8 @@ fn file_list_item(
             format!("{padding}{meta}"),
             Style::default().fg(t.text_secondary),
         ),
-    ]))
+    ]));
+    (item, shortened)
 }
 
 fn entry_meta(entry: &dd_ftp_core::FileEntry, cols: MetaColumns) -> String {
@@ -1585,26 +1622,6 @@ fn entry_meta(entry: &dd_ftp_core::FileEntry, cols: MetaColumns) -> String {
     meta
 }
 
-fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return bytes.to_string();
-    }
-    let (scaled, label) = if bytes >= 1024u64.pow(4) {
-        (bytes as f64 / 1024f64.powi(4), "T")
-    } else if bytes >= 1024u64.pow(3) {
-        (bytes as f64 / 1024f64.powi(3), "G")
-    } else if bytes >= 1024u64.pow(2) {
-        (bytes as f64 / 1024f64.powi(2), "M")
-    } else {
-        (bytes as f64 / 1024.0, "K")
-    };
-    if scaled >= 10.0 {
-        format!("{scaled:.0}{label}")
-    } else {
-        format!("{scaled:.1}{label}")
-    }
-}
-
 fn render_path_bar(
     frame: &mut Frame,
     area: Rect,
@@ -1628,7 +1645,7 @@ fn render_path_bar(
             spans.push(Span::styled("/", Style::default().fg(t.text_secondary)));
             x = x.saturating_add(1);
         }
-        let w = seg.label.chars().count() as u16;
+        let w = cell_width(&seg.label) as u16;
         if w > 0 && x < max_x {
             let vis_w = w.min(max_x.saturating_sub(x));
             controls.push(ControlRegion {
@@ -2471,10 +2488,12 @@ mod column_tests {
 
     #[test]
     fn meta_columns_drop_suffix_from_pane_width() {
-        assert!(meta_columns(31).perms);
-        assert!(meta_columns(25).date && !meta_columns(25).perms);
-        assert!(meta_columns(7).size && !meta_columns(7).date);
-        assert!(!meta_columns(6).size);
+        assert!(meta_columns(47).perms);
+        assert!(meta_columns(41).date && !meta_columns(41).perms);
+        assert!(meta_columns(23).size && !meta_columns(23).date);
+        assert!(!meta_columns(22).size);
+        assert!(!meta_columns(20).size);
+        assert!(meta_columns(40).size);
     }
 
     #[test]

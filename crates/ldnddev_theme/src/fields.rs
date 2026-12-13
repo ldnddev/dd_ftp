@@ -143,7 +143,7 @@ pub const CANONICAL_DEFAULTS: &[(&str, Rgb)] = &[
     ("base_background", Rgb::new(0x0f, 0x11, 0x14)),
     ("body_background", Rgb::new(0x2a, 0x2d, 0x31)),
     ("modal_background", Rgb::new(0x1c, 0x1e, 0x21)),
-    ("selected_background", Rgb::new(0x0f, 0x11, 0x14)),
+    ("selected_background", Rgb::new(0x3a, 0x44, 0x50)),
     ("text_primary", Rgb::new(0xf5, 0xf6, 0xf7)),
     ("text_secondary", Rgb::new(0x9e, 0xa3, 0xaa)),
     ("text_labels", Rgb::new(0xff, 0xaf, 0x46)),
@@ -175,5 +175,33 @@ pub fn extra_default(key: &str) -> Option<Rgb> {
         "text_inverse" => Some(DEFAULT_EXTRA_TEXT_INVERSE),
         "selection" => Some(DEFAULT_EXTRA_SELECTION),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gray(color: Rgb) -> f64 {
+        0.299 * f64::from(color.r) + 0.587 * f64::from(color.g) + 0.114 * f64::from(color.b)
+    }
+
+    fn canonical(key: &str) -> Rgb {
+        CANONICAL_DEFAULTS
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, color)| *color)
+            .unwrap_or_else(|| panic!("missing {key}"))
+    }
+
+    #[test]
+    fn selected_background_differs_from_base_in_grayscale() {
+        let base = canonical("base_background");
+        let body = canonical("body_background");
+        let selected = canonical("selected_background");
+        assert_ne!(selected, base);
+        assert_ne!(selected, body);
+        assert!((gray(selected) - gray(base)).abs() >= 20.0);
+        assert!((gray(selected) - gray(body)).abs() >= 20.0);
     }
 }

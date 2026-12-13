@@ -14,8 +14,9 @@ use dd_ftp_app::{
     parse_octal_mode,
 };
 use dd_ftp_core::{
-    ConnectionInfo, EntryKind, FileEntry, Protocol, TransferDirection, TransferJob, TransferStatus,
-    retry_status,
+    COPIED_SOURCE_RETAINED, ConnectionInfo, EntryKind, FileEntry, Protocol, SourceDelete,
+    TransferDirection, TransferJob, TransferStatus, delete_local_source, is_source_retained,
+    reconnect_offer, retry_status,
 };
 use dd_ftp_transfer::{RetryPick, TransferQueue};
 use uuid::Uuid;
@@ -395,6 +396,8 @@ pub struct Shell {
     fs_ok: Option<String>,
     fs_delete: bool,
     pending_delete: VecDeque<PendingDelete>,
+    /// Remote move source to delete after the copy committed. Not a transfer.
+    cleanup_waiting: Option<TransferJob>,
     file_prompt: Option<FilePrompt>,
     edit: Option<EditSession>,
     edit_relist: bool,
@@ -518,6 +521,7 @@ impl Shell {
             fs_ok: None,
             fs_delete: false,
             pending_delete: VecDeque::new(),
+            cleanup_waiting: None,
             file_prompt: None,
             edit: None,
             edit_relist: false,
@@ -1360,6 +1364,7 @@ impl Shell {
         self.active_connection = None;
         self.file_prompt = None;
         self.pending_delete.clear();
+        self.cleanup_waiting = None;
         self.fs_delete = false;
         self.fs_ok = None;
         self.list_ok_status = None;
@@ -1562,6 +1567,11 @@ impl Shell {
                     let message = session::redact(&err, self.password_secret());
                     self.pending_delete.clear();
                     self.fs_delete = false;
+                    if self.cleanup_waiting.take().is_some() {
+                        self.status = COPIED_SOURCE_RETAINED.to_string();
+                        self.push_toast(self.status.clone());
+                        return;
+                    }
                     if let Some(failure) = dd_ftp_core::parse_new_file_failure(&message) {
                         match failure {
                             dd_ftp_core::NewFileFailure::Exists(name) => {
@@ -1589,6 +1599,18 @@ impl Shell {
                 }
                 if self.fs_delete {
                     self.pending_delete.pop_front();
+                    if let Some(job) = self.cleanup_waiting.take() {
+                        if let Some(mut existing) = self.queue.dismiss_failed(job.id) {
+                            existing.source_retained = false;
+                            existing.last_error = None;
+                            self.queue.mark_completed(existing);
+                        }
+                        self.fs_delete = false;
+                        self.status = "Source removed".to_string();
+                        self.push_toast(self.status.clone());
+                        self.relist_remote();
+                        return;
+                    }
                     if let Some(next) = self.pending_delete.front().cloned() {
                         self.list_ok_status = None;
                         self.dispatch_delete(next);
@@ -2270,6 +2292,16 @@ impl Shell {
                 }
                 self.cancels.remove(&job.id);
                 self.active_jobs = self.active_jobs.saturating_sub(1);
+                if error.as_deref().is_some_and(is_source_retained) {
+                    job.source_retained = true;
+                    job.last_error = Some(COPIED_SOURCE_RETAINED.to_string());
+                    self.queue.mark_failed(job);
+                    self.status = COPIED_SOURCE_RETAINED.to_string();
+                    self.push_toast(self.status.clone());
+                    self.reload_local(Reselect::KeepName);
+                    self.sync_transfer_flag();
+                    return;
+                }
                 if cancelled || self.cancel_all {
                     job.last_error = Some("Cancelled by user".to_string());
                     self.queue.mark_cancelled(job);
@@ -2507,8 +2539,21 @@ impl Shell {
     fn retry_picked(&mut self, pick: RetryPick) {
         let active = self.active_connection.clone();
         let plan = self.queue.plan_retry(pick, active.as_ref());
+        let cleaning = !plan.cleanup.is_empty();
+        if cleaning {
+            self.settle_cleanups(plan.cleanup);
+        }
         if plan.recheck.is_empty() {
-            self.status = retry_status(0, &plan.refused);
+            if !cleaning {
+                if plan.cleanup_blocked.is_empty() {
+                    self.status = retry_status(0, &plan.refused);
+                } else {
+                    self.status = format!(
+                        "{COPIED_SOURCE_RETAINED}. {}.",
+                        reconnect_offer(&plan.cleanup_blocked)
+                    );
+                }
+            }
             return;
         }
         self.cancel_all = false;
@@ -2519,6 +2564,56 @@ impl Shell {
         }
         self.status = retry_status(count, &refused);
         self.drain_scan();
+    }
+
+    /// Delete a retained move source. Does not enqueue the transfer again.
+    fn settle_cleanups(&mut self, jobs: Vec<TransferJob>) {
+        for job in jobs {
+            match job.direction {
+                TransferDirection::Upload => {
+                    match delete_local_source(Path::new(&job.local_path)) {
+                        SourceDelete::Removed => {
+                            if let Some(mut existing) = self.queue.dismiss_failed(job.id) {
+                                existing.source_retained = false;
+                                existing.last_error = None;
+                                self.queue.mark_completed(existing);
+                            }
+                            self.status = "Source removed".to_string();
+                            self.push_toast(self.status.clone());
+                        }
+                        SourceDelete::Retained => {
+                            if let Some(existing) =
+                                self.queue.failed.iter_mut().find(|item| item.id == job.id)
+                            {
+                                existing.source_retained = true;
+                                existing.last_error = Some(COPIED_SOURCE_RETAINED.to_string());
+                            }
+                            self.status = COPIED_SOURCE_RETAINED.to_string();
+                            self.push_toast(self.status.clone());
+                        }
+                    }
+                }
+                TransferDirection::Download => {
+                    if self.pending_delete.is_empty() && self.cleanup_waiting.is_none() {
+                        let name = job
+                            .remote_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&job.remote_path)
+                            .to_string();
+                        let path = job.remote_path.clone();
+                        self.cleanup_waiting = Some(job);
+                        self.dispatch_delete(PendingDelete {
+                            name,
+                            path,
+                            is_dir: false,
+                        });
+                    } else {
+                        self.status = COPIED_SOURCE_RETAINED.to_string();
+                    }
+                }
+            }
+        }
     }
 
     fn cancel_transfers(&mut self) {
@@ -4512,6 +4607,7 @@ impl Shell {
             }
             FilePrompt::Delete { jobs } => match key {
                 "y" | "enter" => {
+                    self.cleanup_waiting = None;
                     self.pending_delete = jobs;
                     self.fs_delete = true;
                     if let Some(next) = self.pending_delete.front().cloned() {
@@ -4724,6 +4820,7 @@ impl Shell {
         if !self.connected {
             self.reject("Not connected");
             self.pending_delete.clear();
+            self.cleanup_waiting = None;
             self.fs_delete = false;
             return;
         }
@@ -5036,6 +5133,22 @@ impl Shell {
             job.stamp_site(info);
         }
         job.last_error = Some("move failed".into());
+        self.queue.mark_failed(job);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_retained_upload(&mut self, local: &Path, remote: &str) {
+        let mut job = TransferJob::new(
+            local.to_string_lossy().to_string(),
+            remote,
+            TransferDirection::Upload,
+        );
+        job.delete_source = true;
+        job.source_retained = true;
+        job.last_error = Some(COPIED_SOURCE_RETAINED.into());
+        if let Some(info) = self.active_connection.as_ref() {
+            job.stamp_site(info);
+        }
         self.queue.mark_failed(job);
     }
 

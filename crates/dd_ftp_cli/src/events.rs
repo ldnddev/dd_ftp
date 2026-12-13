@@ -330,6 +330,7 @@ pub(crate) fn handle_key(
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                 if kind == ChoicePromptKind::ConfirmDelete {
                     runtime.pending_delete.clear();
+                    runtime.cleanup_jobs.clear();
                 }
                 if kind == ChoicePromptKind::ConfirmEditLarge {
                     crate::session::cancel_edit(app, runtime, false);
@@ -2534,6 +2535,56 @@ mod site_retry_tests {
         );
 
         let _ = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retained_source_retry_does_not_rewrite_the_destination() {
+        let dir = unique_temp("dd_ftp_retained");
+        let source = dir.join("source-dir");
+        std::fs::create_dir(&source).unwrap();
+        let kept = dir.join("committed.txt");
+        std::fs::write(&kept, b"committed-bytes").unwrap();
+        let prod = site("prod", "a.example", 22, Protocol::Sftp, "ada");
+        let mut job = TransferJob::new(
+            source.to_string_lossy().to_string(),
+            "/pub/move.txt",
+            TransferDirection::Upload,
+        );
+        job.delete_source = true;
+        job.source_retained = true;
+        job.stamp_site(&prod);
+        job.last_error = Some(dd_ftp_core::COPIED_SOURCE_RETAINED.into());
+        let mut app = AppState {
+            connected: true,
+            focus: FocusPane::Queue,
+            active_connection: Some(prod),
+            ..Default::default()
+        };
+        app.queue.mark_failed(job);
+        let (mut runtime, _rx) = test_runtime();
+
+        press(&mut app, &mut runtime, KeyCode::Char('R'));
+        assert!(app.queue.pending.is_empty());
+        assert!(app.queue.active.is_empty());
+        assert!(runtime.pending_scan.is_empty());
+        assert!(runtime.in_flight.is_none());
+        assert!(source.is_dir());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"committed-bytes");
+        assert_eq!(app.queue.failed.len(), 1);
+        assert!(app.queue.failed[0].source_retained);
+        assert!(
+            app.status.contains(dd_ftp_core::COPIED_SOURCE_RETAINED),
+            "{}",
+            app.status
+        );
+        assert!(!app.status.contains("s3cret-value"));
+
+        press(&mut app, &mut runtime, KeyCode::Char('R'));
+        assert!(app.queue.pending.is_empty());
+        assert!(runtime.pending_scan.is_empty());
+        assert!(runtime.in_flight.is_none());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"committed-bytes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

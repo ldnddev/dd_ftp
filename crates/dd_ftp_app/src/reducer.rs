@@ -3,7 +3,7 @@ use crate::{
     ChoicePromptKind, FocusPane, PromptKind, QuickConnectField, SelectPolicy, SettingsField,
     TextField, TextPromptKind, Toast, WORKER_MAX_CONCURRENCY_LIMIT,
 };
-use dd_ftp_core::{retry_status, FileEntry, Protocol};
+use dd_ftp_core::{reconnect_offer, retry_status, FileEntry, Protocol, COPIED_SOURCE_RETAINED};
 use dd_ftp_transfer::{RetryPick, RetryPlan};
 
 /// Footer status stays for live progress. Results the user can miss there
@@ -84,6 +84,20 @@ fn resolve_select(
 
 fn finish_retry(state: &mut AppState, plan: RetryPlan, keep_job: bool) {
     if plan.recheck.is_empty() && plan.refused.is_empty() {
+        if !plan.cleanup.is_empty() {
+            set_status(state, COPIED_SOURCE_RETAINED);
+            return;
+        }
+        if !plan.cleanup_blocked.is_empty() {
+            set_status(
+                state,
+                format!(
+                    "{COPIED_SOURCE_RETAINED}. {}.",
+                    reconnect_offer(&plan.cleanup_blocked)
+                ),
+            );
+            return;
+        }
         set_status(state, "No failed transfer to retry");
         return;
     }
@@ -1522,6 +1536,32 @@ mod worker_flag_tests {
         );
         assert!(!s.worker_cancel_requested);
         assert_eq!(s.queue.pending.len(), 1);
+    }
+
+    #[test]
+    fn retry_of_a_retained_source_does_not_requeue() {
+        let info = site();
+        let mut s = AppState {
+            active_connection: Some(info.clone()),
+            ..Default::default()
+        };
+        let mut fail = TransferJob::new("/tmp/move", "/pub/move", TransferDirection::Upload);
+        fail.stamp_site(&info);
+        fail.source_retained = true;
+        fail.delete_source = true;
+        fail.last_error = Some(dd_ftp_core::COPIED_SOURCE_RETAINED.into());
+        s.queue.mark_failed(fail);
+        reduce(&mut s, Action::RetryLastFailed);
+        assert!(s.queue.pending.is_empty());
+        assert!(s.queue.active.is_empty());
+        assert_eq!(s.queue.failed.len(), 1);
+        assert!(s.queue.failed[0].source_retained);
+        assert!(
+            s.status.contains(dd_ftp_core::COPIED_SOURCE_RETAINED),
+            "{}",
+            s.status
+        );
+        assert!(!s.status.contains("s3cret-value"));
     }
 
     #[test]

@@ -11,9 +11,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use dd_ftp_app::{OverwritePolicy, PendingFile};
+#[cfg(test)]
+use dd_ftp_core::COPIED_SOURCE_RETAINED;
 use dd_ftp_core::{
-    ConnectionInfo, EntryKind, FileEntry, Protocol, RemoteSession, TransferDirection, TransferJob,
-    create_no_follow,
+    ConnectionInfo, EntryKind, FileEntry, LocalStage, Protocol, RemoteSession, SourceDelete,
+    TransferDirection, TransferJob, delete_local_source, is_source_retained, replace_refused,
+    source_retained_error, staged_partial,
 };
 use dd_ftp_ftp::UnifiedFtpSession;
 use dd_ftp_protocols::SftpSession;
@@ -532,22 +535,60 @@ fn fake_transfer(
                 progress.emit(transferred, size);
             }
             progress.emit(bytes.len() as u64, size);
+            let partial = staged_partial(&job.remote_path, &job.id.to_string())
+                .map_err(anyhow::Error::msg)?;
+            let refuse = {
+                let mut guard = tree.lock().unwrap_or_else(|err| err.into_inner());
+                guard.put_bytes(&partial, &bytes);
+                let refuse = guard.refuse_rename;
+                if refuse {
+                    guard.remove_bytes(&partial);
+                }
+                refuse
+            };
+            if cancel.load(Ordering::Relaxed) {
+                tree.lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .remove_bytes(&partial);
+                anyhow::bail!("cancelled");
+            }
+            if refuse {
+                anyhow::bail!("{}", replace_refused(&job.remote_path, "rename refused"));
+            }
             tree.lock()
                 .unwrap_or_else(|err| err.into_inner())
                 .put_bytes(&job.remote_path, &bytes);
+            tree.lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove_bytes(&partial);
             if job.delete_source {
-                let _ = std::fs::remove_file(&job.local_path);
+                let fail = tree
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .fail_source_delete;
+                if fail {
+                    anyhow::bail!("{}", source_retained_error("could not delete source"));
+                }
+                if delete_local_source(Path::new(&job.local_path)) == SourceDelete::Retained {
+                    anyhow::bail!("{}", source_retained_error("could not delete source"));
+                }
             }
             Ok(())
         }
         TransferDirection::Download => {
-            let bytes = {
+            let (bytes, stop_after, fail_write, short_download) = {
                 let guard = tree.lock().unwrap_or_else(|err| err.into_inner());
-                guard
+                let bytes = guard
                     .files
                     .get(&job.remote_path)
                     .cloned()
-                    .with_context(|| format!("remote file is missing: {}", job.remote_path))?
+                    .with_context(|| format!("remote file is missing: {}", job.remote_path))?;
+                (
+                    bytes,
+                    guard.stop_download_after,
+                    guard.fail_download_write,
+                    guard.short_download,
+                )
             };
             let path = Path::new(&job.local_path);
             if let Some(parent) = path.parent()
@@ -555,27 +596,44 @@ fn fake_transfer(
             {
                 std::fs::create_dir_all(parent)?;
             }
-            if let Ok(meta) = std::fs::symlink_metadata(path)
-                && meta.file_type().is_symlink()
-            {
-                anyhow::bail!("refusing to write through symlink {}", path.display());
+            let mut stage = LocalStage::begin(path, &job.id.to_string())?;
+            if fail_write {
+                let err =
+                    std::io::Error::new(std::io::ErrorKind::StorageFull, "no space left on device");
+                anyhow::bail!("{}", stage.abort(err));
             }
-            let mut file = create_no_follow(path)?;
             let size = Some(bytes.len() as u64);
+            let write_limit = if short_download {
+                bytes.len().saturating_sub(1) as u64
+            } else {
+                bytes.len() as u64
+            };
             let mut transferred = 0_u64;
-            while transferred < bytes.len() as u64 {
+            while transferred < write_limit {
                 if cancel.load(Ordering::Relaxed) {
-                    anyhow::bail!("cancelled");
+                    let err = std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled");
+                    anyhow::bail!("{}", stage.abort(err));
                 }
-                let next = transferred
-                    .saturating_add(CHUNK as u64)
-                    .min(bytes.len() as u64);
-                use std::io::Write;
-                file.write_all(&bytes[transferred as usize..next as usize])?;
+                let next = transferred.saturating_add(CHUNK as u64).min(write_limit);
+                if let Err(err) = stage.write_all(&bytes[transferred as usize..next as usize]) {
+                    anyhow::bail!("{}", stage.abort(err));
+                }
                 transferred = next;
                 progress.emit(transferred, size);
+                if stop_after.is_some_and(|limit| transferred >= limit) {
+                    let err = std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled");
+                    anyhow::bail!("{}", stage.abort(err));
+                }
             }
+            stage.commit(size)?;
             if job.delete_source {
+                let fail = tree
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .fail_source_delete;
+                if fail {
+                    anyhow::bail!("{}", source_retained_error("could not delete source"));
+                }
                 tree.lock()
                     .unwrap_or_else(|err| err.into_inner())
                     .remove_bytes(&job.remote_path);
@@ -669,30 +727,51 @@ async fn live_transfer(
         None => connect_pooled(info.clone()).await?,
     };
     let mut outcome = transfer_one(&mut session, job, Arc::clone(&cancel), progress).await;
-    if outcome.is_err() && reused && !cancel.load(Ordering::Relaxed) {
+    if outcome.is_err() && reused && !cancel.load(Ordering::Relaxed) && !is_retained(&outcome) {
         disconnect_pooled(&mut session).await;
         session = connect_pooled(info.clone()).await?;
-        outcome = transfer_one(&mut session, job, cancel, progress).await;
+        outcome = transfer_one(&mut session, job, Arc::clone(&cancel), progress).await;
+    }
+    if outcome.is_ok() && job.delete_source {
+        outcome = remove_committed_source(&mut session, job).await;
     }
     if outcome.is_ok() {
-        if job.delete_source && job.direction == TransferDirection::Download {
-            let removed = match &mut session {
-                Pooled::Sftp(session) => session.remove_file(&job.remote_path).await,
-                Pooled::Ftp(session) => session.remove_file(&job.remote_path).await,
-            };
-            if let Err(err) = removed {
-                disconnect_pooled(&mut session).await;
-                return Err(err);
-            }
-        }
         return_pooled(pool, session, &info, pool_max);
-        if job.delete_source && job.direction == TransferDirection::Upload {
-            let _ = std::fs::remove_file(&job.local_path);
-        }
         Ok(())
     } else {
         disconnect_pooled(&mut session).await;
         outcome
+    }
+}
+
+fn is_retained(result: &Result<()>) -> bool {
+    result
+        .as_ref()
+        .err()
+        .is_some_and(|err| is_source_retained(&err.to_string()))
+}
+
+async fn remove_committed_source(session: &mut Pooled, job: &TransferJob) -> Result<()> {
+    let removed = match job.direction {
+        TransferDirection::Upload => {
+            std::fs::remove_file(&job.local_path).map_err(anyhow::Error::from)
+        }
+        TransferDirection::Download => match session {
+            Pooled::Sftp(session) => session.remove_file(&job.remote_path).await,
+            Pooled::Ftp(session) => session.remove_file(&job.remote_path).await,
+        },
+    };
+    match removed {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+                || err.to_string().to_ascii_lowercase().contains("not found") =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(anyhow!("{}", source_retained_error(&err.to_string()))),
     }
 }
 
@@ -883,5 +962,99 @@ mod tests {
                 .any(|path| path.contains("secret") || path.contains("leak"))
         );
         assert!(!remotes.iter().any(|path| path.contains("loop")));
+    }
+
+    fn progress_sink() -> ProgressSink {
+        let (tx, _rx) = mpsc::channel();
+        ProgressSink {
+            tx,
+            generation: 1,
+            id: Uuid::nil(),
+            last: Mutex::new(None),
+        }
+    }
+
+    fn download_job(dest: &Path) -> TransferJob {
+        TransferJob::new(
+            dest.to_string_lossy().to_string(),
+            "/report.txt",
+            TransferDirection::Download,
+        )
+    }
+
+    #[test]
+    fn cancelled_short_and_full_disk_keep_the_previous_download() {
+        let dir = temp_dir("dd_ftp_stage_dl");
+        let dest = dir.join("report.txt");
+        std::fs::write(&dest, b"previous-bytes").unwrap();
+        let tree = Arc::new(Mutex::new(FakeTree::empty()));
+        tree.lock()
+            .unwrap()
+            .put_bytes("/report.txt", b"brand-new-bytes");
+        let job = download_job(&dest);
+        let cancel = AtomicBool::new(false);
+
+        tree.lock().unwrap().stop_download_after = Some(1);
+        let err = fake_transfer(&tree, &job, &cancel, &progress_sink()).unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous-bytes");
+
+        tree.lock().unwrap().stop_download_after = None;
+        tree.lock().unwrap().short_download = true;
+        let err = fake_transfer(&tree, &job, &cancel, &progress_sink()).unwrap_err();
+        assert!(err.to_string().contains("short file"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous-bytes");
+
+        tree.lock().unwrap().short_download = false;
+        tree.lock().unwrap().fail_download_write = true;
+        let err = fake_transfer(&tree, &job, &cancel, &progress_sink()).unwrap_err();
+        assert!(err.to_string().contains("no space"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous-bytes");
+        assert!(is_source_retained(COPIED_SOURCE_RETAINED));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_refusal_and_source_delete_do_not_recopy() {
+        let dir = temp_dir("dd_ftp_stage_up");
+        let source = dir.join("move.txt");
+        std::fs::write(&source, b"new-bytes").unwrap();
+        let tree = Arc::new(Mutex::new(FakeTree::empty()));
+        tree.lock().unwrap().put_bytes("/move.txt", b"remote-bytes");
+        tree.lock().unwrap().refuse_rename = true;
+        let job = TransferJob::new(
+            source.to_string_lossy().to_string(),
+            "/move.txt",
+            TransferDirection::Upload,
+        );
+        let cancel = AtomicBool::new(false);
+        let err = fake_transfer(&tree, &job, &cancel, &progress_sink()).unwrap_err();
+        assert!(err.to_string().contains("left unchanged"), "{err}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/move.txt"),
+            Some(&b"remote-bytes"[..])
+        );
+        let partials: Vec<_> = tree
+            .lock()
+            .unwrap()
+            .files
+            .keys()
+            .filter(|path| path.contains(".ddftp-partial-"))
+            .cloned()
+            .collect();
+        assert!(partials.is_empty(), "{partials:?}");
+
+        tree.lock().unwrap().refuse_rename = false;
+        tree.lock().unwrap().fail_source_delete = true;
+        let mut move_job = job;
+        move_job.delete_source = true;
+        let err = fake_transfer(&tree, &move_job, &cancel, &progress_sink()).unwrap_err();
+        assert!(is_source_retained(&err.to_string()), "{err}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/move.txt"),
+            Some(&b"new-bytes"[..])
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"new-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

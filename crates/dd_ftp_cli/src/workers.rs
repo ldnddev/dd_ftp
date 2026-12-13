@@ -5,7 +5,10 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use dd_ftp_app::{reduce, Action, AppState, SelectPolicy};
-use dd_ftp_core::{retry_status, ConnectionInfo, Protocol, RemoteSession, TransferDirection};
+use dd_ftp_core::{
+    is_source_retained, retry_status, source_retained_error, ConnectionInfo, Protocol,
+    RemoteSession, TransferDirection, COPIED_SOURCE_RETAINED,
+};
 use dd_ftp_ftp::UnifiedFtpSession;
 use dd_ftp_protocols::SftpSession;
 use dd_ftp_storage::SecretStore;
@@ -297,6 +300,10 @@ async fn run_pooled_job(
         }
     }
 
+    if outcome.is_ok() && job.delete_source {
+        outcome = remove_committed_source(&mut session, job).await;
+    }
+
     if outcome.is_ok() && !cancel.load(Ordering::Relaxed) {
         (outcome, Some(session))
     } else {
@@ -305,11 +312,52 @@ async fn run_pooled_job(
     }
 }
 
+async fn remove_committed_source(
+    session: &mut SessionHandle,
+    job: &dd_ftp_core::TransferJob,
+) -> anyhow::Result<()> {
+    let removed = match job.direction {
+        TransferDirection::Upload => {
+            std::fs::remove_file(&job.local_path).map_err(anyhow::Error::from)
+        }
+        TransferDirection::Download => match session {
+            SessionHandle::Sftp(session) => session.remove_file(&job.remote_path).await,
+            SessionHandle::Ftp(session) => session.remove_file(&job.remote_path).await,
+        },
+    };
+    match removed {
+        Ok(()) => Ok(()),
+        Err(err) if source_already_gone(&err) => Ok(()),
+        Err(err) => Err(anyhow::anyhow!(
+            "{}",
+            source_retained_error(&err.to_string())
+        )),
+    }
+}
+
+fn source_already_gone(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+        || err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("no such file")
+        || err.to_string().to_ascii_lowercase().contains("not found")
+}
+
 pub(crate) fn handle_worker_result(
     app: &mut AppState,
     runtime: &mut Runtime,
     mut msg: WorkerResult,
 ) {
+    let retained = matches!(&msg.outcome, Err(err) if is_source_retained(&err.to_string()));
+    if retained {
+        msg.job.source_retained = true;
+        msg.job.last_error = Some(COPIED_SOURCE_RETAINED.to_string());
+        reduce(app, Action::MarkTransferFailed(msg.job));
+        reduce(app, Action::SetStatus(COPIED_SOURCE_RETAINED.to_string()));
+        return;
+    }
     if app.worker_cancel_requested || msg.was_cancelled {
         if msg.job.edit_after {
             crate::session::cancel_edit(app, runtime, true);
@@ -325,11 +373,9 @@ pub(crate) fn handle_worker_result(
                 TransferDirection::Upload => "upload",
                 TransferDirection::Download => "download",
             };
-            let delete_source = msg.job.delete_source;
             let edit_after = msg.job.edit_after;
             let direction = msg.job.direction;
             let local_path = msg.job.local_path.clone();
-            let remote_path = msg.job.remote_path.clone();
             msg.job.last_error = None;
             reduce(app, Action::MarkTransferCompleted(msg.job));
             reduce(app, Action::SetStatus(format!("{name} complete")));
@@ -344,38 +390,6 @@ pub(crate) fn handle_worker_result(
             }) {
                 let _ = std::fs::remove_file(&local_path);
                 runtime.edit_session = None;
-            }
-
-            if delete_source {
-                match direction {
-                    TransferDirection::Upload => {
-                        runtime
-                            .pending_delete
-                            .push_back(crate::session::PendingDelete {
-                                name: std::path::Path::new(&local_path)
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| local_path.clone()),
-                                path: local_path,
-                                is_dir: false,
-                                remote: false,
-                            });
-                    }
-                    TransferDirection::Download => {
-                        runtime
-                            .pending_delete
-                            .push_back(crate::session::PendingDelete {
-                                name: remote_path
-                                    .rsplit('/')
-                                    .next()
-                                    .unwrap_or(&remote_path)
-                                    .to_string(),
-                                path: remote_path,
-                                is_dir: false,
-                                remote: true,
-                            });
-                    }
-                }
             }
 
             crate::session::request_local_list(

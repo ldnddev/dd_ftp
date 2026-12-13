@@ -1403,6 +1403,40 @@ fn retry_on_another_site_does_not_transfer(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn retained_source_retry_does_not_rewrite_the_destination(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source-dir");
+    std::fs::create_dir(&source).unwrap();
+    let tree = trusted_tree();
+    tree.lock().unwrap().put_bytes("/move.txt", b"remote-bytes");
+    let shell = mount(cx, edit_options(dir.path(), std::sync::Arc::clone(&tree)));
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.stage_retained_upload(&source, "/move.txt");
+        shell.handle_key("3", cx);
+        shell.handle_key("shift-r", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("Copied, source retained"), "{text}");
+        assert!(text.contains("queue:pending=0 active=0 failed=1"), "{text}");
+        assert!(!text.contains("overwrite:"), "{text}");
+        assert!(!text.contains("s3cret-value"), "{text}");
+        assert!(source.is_dir());
+        assert_eq!(
+            tree.lock().unwrap().bytes("/move.txt"),
+            Some(&b"remote-bytes"[..])
+        );
+        shell.handle_key("shift-r", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("Copied, source retained"), "{text}");
+        assert!(text.contains("queue:pending=0 active=0 failed=1"), "{text}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/move.txt"),
+            Some(&b"remote-bytes"[..])
+        );
+    });
+}
+
+#[gpui::test]
 fn path_escape_rejects_a_remote_name(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let tree = trusted_tree();

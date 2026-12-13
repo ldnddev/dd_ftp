@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use dd_ftp_core::{ConnectionInfo, JobSite, TransferJob, TransferStatus};
+use dd_ftp_core::{
+    ConnectionInfo, JobSite, TransferDirection, TransferJob, TransferStatus, COPIED_SOURCE_RETAINED,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +18,27 @@ pub enum RetryPick {
 pub struct RetryPlan {
     pub recheck: Vec<TransferJob>,
     pub refused: Vec<JobSite>,
+    /// Copy already committed. Delete the source and do not open the destination.
+    pub cleanup: Vec<TransferJob>,
+    /// Remote source on another site. Left failed. Nothing is transferred.
+    pub cleanup_blocked: Vec<JobSite>,
+}
+
+fn empty_plan() -> RetryPlan {
+    RetryPlan {
+        recheck: Vec::new(),
+        refused: Vec::new(),
+        cleanup: Vec::new(),
+        cleanup_blocked: Vec::new(),
+    }
+}
+
+/// A local source can be removed on any connection. A remote source cannot.
+fn can_delete_source(job: &TransferJob, active: Option<&ConnectionInfo>) -> bool {
+    match job.direction {
+        TransferDirection::Upload => true,
+        TransferDirection::Download => active.is_some_and(|info| job.site.same_site(info)),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -188,34 +211,44 @@ impl TransferQueue {
     }
 
     /// Take failed jobs. A different site stays failed. A match is returned for a recheck.
+    /// A retained source is returned for deletion only and stays failed until that delete works.
     pub fn plan_retry(&mut self, pick: RetryPick, active: Option<&ConnectionInfo>) -> RetryPlan {
         if let RetryPick::One(id) = pick {
             let Some(index) = self.failed.iter().position(|job| job.id == id) else {
-                return RetryPlan {
-                    recheck: Vec::new(),
-                    refused: Vec::new(),
-                };
+                return empty_plan();
             };
+            if self.failed[index].source_retained {
+                let job = self.failed[index].clone();
+                if can_delete_source(&job, active) {
+                    let mut plan = empty_plan();
+                    plan.cleanup.push(job);
+                    return plan;
+                }
+                let site = job.site.clone();
+                self.failed[index].last_error = Some(COPIED_SOURCE_RETAINED.to_string());
+                self.failed[index].updated_at = Utc::now();
+                let mut plan = empty_plan();
+                plan.cleanup_blocked.push(site);
+                return plan;
+            }
             let mut job = self.failed.remove(index);
             if active.is_some_and(|info| job.site.same_site(info)) {
                 job.retries = job.retries.saturating_add(1);
                 job.last_error = None;
                 job.status = TransferStatus::Pending;
                 job.updated_at = Utc::now();
-                return RetryPlan {
-                    recheck: vec![job],
-                    refused: Vec::new(),
-                };
+                let mut plan = empty_plan();
+                plan.recheck.push(job);
+                return plan;
             }
             let site = job.site.clone();
             job.status = TransferStatus::Failed;
             job.last_error = Some(format!("Reconnect to {}", site.reconnect_label()));
             job.updated_at = Utc::now();
             self.failed.insert(index, job);
-            return RetryPlan {
-                recheck: Vec::new(),
-                refused: vec![site],
-            };
+            let mut plan = empty_plan();
+            plan.refused.push(site);
+            return plan;
         }
         let taken = match pick {
             RetryPick::Last => self.failed.pop().into_iter().collect(),
@@ -224,8 +257,24 @@ impl TransferQueue {
         };
         let mut recheck = Vec::new();
         let mut refused = Vec::new();
+        let mut cleanup = Vec::new();
+        let mut cleanup_blocked = Vec::new();
         let mut put_back = Vec::new();
         for mut job in taken {
+            if job.source_retained {
+                if can_delete_source(&job, active) {
+                    cleanup.push(job.clone());
+                    put_back.push(job);
+                } else {
+                    let site = job.site.clone();
+                    job.status = TransferStatus::Failed;
+                    job.last_error = Some(COPIED_SOURCE_RETAINED.to_string());
+                    job.updated_at = Utc::now();
+                    cleanup_blocked.push(site);
+                    put_back.push(job);
+                }
+                continue;
+            }
             if active.is_some_and(|info| job.site.same_site(info)) {
                 job.retries = job.retries.saturating_add(1);
                 job.last_error = None;
@@ -242,7 +291,12 @@ impl TransferQueue {
             }
         }
         self.failed.extend(put_back);
-        RetryPlan { recheck, refused }
+        RetryPlan {
+            recheck,
+            refused,
+            cleanup,
+            cleanup_blocked,
+        }
     }
 }
 
@@ -473,6 +527,7 @@ mod tests {
         );
         assert!(!format!("{:?}", q.failed[0]).contains("s3cret-value"));
         assert!(q.pending.is_empty());
+        assert!(plan.cleanup.is_empty());
 
         q.enqueue(stamped("run", &prod));
         q.enqueue(stamped("stop", &backup));
@@ -481,5 +536,46 @@ mod tests {
         assert_eq!(q.pending.len(), 1);
         assert!(q.pending[0].site.same_site(&prod));
         assert_eq!(q.failed.len(), 2);
+    }
+
+    #[test]
+    fn retained_source_is_cleanup_not_a_rewrite() {
+        use dd_ftp_core::TransferDirection;
+        let prod = site("prod", "a.example");
+        let backup = site("backup", "b.example");
+        let mut kept = stamped("move.txt", &prod);
+        kept.source_retained = true;
+        kept.last_error = Some(COPIED_SOURCE_RETAINED.into());
+        let mut remote = stamped("down.txt", &prod);
+        remote.direction = TransferDirection::Download;
+        remote.source_retained = true;
+        remote.last_error = Some(COPIED_SOURCE_RETAINED.into());
+        let mut q = TransferQueue::default();
+        q.mark_failed(kept);
+        q.mark_failed(remote.clone());
+
+        let plan = q.plan_retry(RetryPick::All, Some(&prod));
+        assert!(plan.recheck.is_empty());
+        assert!(plan.refused.is_empty());
+        assert_eq!(plan.cleanup.len(), 2);
+        assert!(plan.cleanup.iter().all(|job| job.source_retained));
+        assert!(q.pending.is_empty());
+        assert_eq!(q.failed.len(), 2);
+        assert!(q.failed.iter().all(|job| job.source_retained));
+
+        let plan = q.plan_retry(RetryPick::Last, Some(&backup));
+        assert!(plan.recheck.is_empty());
+        assert!(
+            plan.cleanup.is_empty(),
+            "a remote source on another site is not deleted"
+        );
+        assert_eq!(plan.cleanup_blocked.len(), 1);
+        assert!(q.pending.is_empty());
+        assert_eq!(q.failed.len(), 2);
+        assert_eq!(
+            q.failed.last().unwrap().last_error.as_deref(),
+            Some(COPIED_SOURCE_RETAINED)
+        );
+        assert!(!format!("{:?}", q.failed).contains("s3cret-value"));
     }
 }

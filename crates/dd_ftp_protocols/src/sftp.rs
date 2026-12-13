@@ -14,11 +14,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dd_ftp_core::{
-    create_no_follow, create_private_new, open_append_no_follow, ConnectionInfo, EntryKind,
-    FileEntry, ProgressCb, RemoteSession, TransferJob,
+    create_private_new, open_append_no_follow, replace_refused, staged_partial, ConnectionInfo,
+    EntryKind, FileEntry, LocalStage, ProgressCb, RemoteSession, TransferJob,
 };
 use ssh2::{
-    CheckResult, FileStat, HashType, HostKeyType, KnownHostFileKind, OpenFlags, OpenType, Session,
+    CheckResult, FileStat, HashType, HostKeyType, KnownHostFileKind, OpenFlags, OpenType,
+    RenameFlags, Session,
 };
 use uuid::Uuid;
 
@@ -519,31 +520,54 @@ impl SftpSession {
 
         let mut local_file = File::open(&job.local_path)
             .with_context(|| format!("cannot open local file: {}", job.local_path))?;
-        let size = local_file.metadata().ok().map(|m| m.len());
-
-        let remote_path = Path::new(&job.remote_path);
+        let size = local_file.metadata().ok().map(|meta| meta.len());
+        let partial = staged_partial(&job.remote_path, &job.id.to_string())
+            .map_err(|message| anyhow!(message))?;
+        let partial_path = Path::new(&partial);
         let mut remote_file = sftp
-            .create(remote_path)
-            .with_context(|| format!("cannot create remote file: {}", job.remote_path))?;
+            .open_mode(
+                partial_path,
+                exclusive_create_flags(),
+                0o644,
+                OpenType::File,
+            )
+            .with_context(|| format!("cannot create remote partial: {partial}"))?;
 
         let mut transferred = 0_u64;
         let mut buf = [0_u8; 64 * 1024];
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("cancelled");
+        let write_result = (|| {
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("cancelled");
+                }
+                let read = local_file.read(&mut buf)?;
+                if read == 0 {
+                    break;
+                }
+                remote_file.write_all(&buf[..read])?;
+                transferred = transferred.saturating_add(read as u64);
+                on_progress(transferred, size);
             }
-
-            let read = local_file.read(&mut buf)?;
-            if read == 0 {
-                break;
+            if let Some(expected) = size {
+                if transferred != expected {
+                    bail!("short file: wrote {transferred} of {expected} bytes");
+                }
             }
-            remote_file.write_all(&buf[..read])?;
-            transferred = transferred.saturating_add(read as u64);
-            on_progress(transferred, size);
+            Ok(())
+        })();
+        drop(remote_file);
+        if let Err(err) = write_result {
+            return Err(abandon_partial(&sftp, partial_path, err));
         }
 
-        Ok(())
+        let flags = RenameFlags::ATOMIC | RenameFlags::OVERWRITE | RenameFlags::NATIVE;
+        match sftp.rename(partial_path, Path::new(&job.remote_path), Some(flags)) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let reason = replace_refused(&job.remote_path, &err.to_string());
+                Err(abandon_partial(&sftp, partial_path, anyhow!(reason)))
+            }
+        }
     }
 
     fn download_sync<F>(
@@ -559,38 +583,56 @@ impl SftpSession {
             .sftp()
             .context("failed to initialize sftp subsystem")?;
 
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
         let remote_path = Path::new(&job.remote_path);
         let mut remote_file = sftp
             .open(remote_path)
             .with_context(|| format!("cannot open remote file: {}", job.remote_path))?;
-        let size = sftp.stat(remote_path).ok().and_then(|s| s.size);
+        let size = sftp
+            .stat(remote_path)
+            .ok()
+            .and_then(|stat| stat.size)
+            .or(job.size_bytes);
 
         let local_path = PathBuf::from(&job.local_path);
         if let Some(parent) = local_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create local parent dir: {}", parent.display()))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("cannot create local parent dir: {}", parent.display())
+                })?;
+            }
         }
 
-        let mut local_file = create_no_follow(&local_path)
+        let mut stage = LocalStage::begin(&local_path, &job.id.to_string())
             .with_context(|| format!("cannot create local file: {}", local_path.display()))?;
-
-        let mut transferred = 0_u64;
         let mut buf = [0_u8; 64 * 1024];
-
+        let mut transferred = 0_u64;
         loop {
             if cancel.load(Ordering::Relaxed) {
-                bail!("cancelled");
+                return Err(anyhow!(stage.abort(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "cancelled",
+                ))));
             }
-
-            let read = remote_file.read(&mut buf)?;
+            let read = match remote_file.read(&mut buf) {
+                Ok(read) => read,
+                Err(err) => return Err(anyhow!(stage.abort(err))),
+            };
             if read == 0 {
                 break;
             }
-            local_file.write_all(&buf[..read])?;
+            if let Err(err) = stage.write_all(&buf[..read]) {
+                return Err(anyhow!(stage.abort(err)));
+            }
             transferred = transferred.saturating_add(read as u64);
             on_progress(transferred, size);
         }
-
+        stage
+            .commit(size)
+            .map_err(|err| anyhow!(err))
+            .with_context(|| format!("cannot commit local file: {}", local_path.display()))?;
         Ok(())
     }
 
@@ -811,6 +853,16 @@ impl RemoteSession for SftpSession {
         })
         .await
         .map_err(|e| anyhow!("join error during set_permissions: {e}"))?
+    }
+}
+
+fn abandon_partial(sftp: &ssh2::Sftp, partial: &Path, err: anyhow::Error) -> anyhow::Error {
+    match sftp.unlink(partial) {
+        Ok(()) => err,
+        Err(remove) => anyhow!(
+            "{err}; could not remove temp {}: {remove}",
+            partial.display()
+        ),
     }
 }
 

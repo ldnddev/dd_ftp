@@ -144,6 +144,9 @@ pub struct TransferJob {
     pub delete_source: bool,
     /// After a successful download, open the local file in $EDITOR and upload on change.
     pub edit_after: bool,
+    /// The copy is in place and the move source is still there. A retry only deletes it.
+    #[serde(default)]
+    pub source_retained: bool,
     /// Stamped at enqueue. Missing on older values, which match no live connection.
     #[serde(default)]
     pub site: JobSite,
@@ -170,6 +173,7 @@ impl TransferJob {
             last_error: None,
             delete_source: false,
             edit_after: false,
+            source_retained: false,
             site: JobSite::default(),
         }
     }

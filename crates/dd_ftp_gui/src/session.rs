@@ -29,6 +29,16 @@ pub struct FakeTree {
     pub extra_on_refresh: Option<FileEntry>,
     /// Transfer workers wait here until a test clears the flag or cancels.
     pub hold_transfers: bool,
+    /// Upload rename refuses, so the live remote bytes stay as they are.
+    pub refuse_rename: bool,
+    /// After a committed upload or download, source deletion fails.
+    pub fail_source_delete: bool,
+    /// Download writes this many bytes, then aborts and leaves the destination.
+    pub stop_download_after: Option<u64>,
+    /// Download write fails as if the disk were full.
+    pub fail_download_write: bool,
+    /// Download writes one byte less than the server length, then refuses to commit.
+    pub short_download: bool,
 }
 
 impl FakeTree {
@@ -42,6 +52,11 @@ impl FakeTree {
             host_key: FakeHostKey::Trusted,
             extra_on_refresh: None,
             hold_transfers: false,
+            refuse_rename: false,
+            fail_source_delete: false,
+            stop_download_after: None,
+            fail_download_write: false,
+            short_download: false,
         }
     }
 

@@ -323,6 +323,7 @@ pub(crate) fn queue_deletes_for_pane(app: &mut AppState, runtime: &mut Runtime) 
         .cloned()
         .collect();
     runtime.pending_delete.clear();
+    runtime.cleanup_jobs.clear();
     for entry in entries {
         if entry.name == "." || entry.name == ".." {
             continue;
@@ -385,6 +386,7 @@ pub(crate) fn delete_pending(app: &mut AppState, runtime: &mut Runtime, job: Pen
         if !app.connected {
             reduce(app, Action::SetStatus("Not connected".to_string()));
             runtime.pending_delete.clear();
+            runtime.cleanup_jobs.clear();
             return;
         }
         let path = job.path.clone();

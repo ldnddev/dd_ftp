@@ -16,8 +16,9 @@ use dd_ftp_app::{
     TextPromptKind, Toast,
 };
 use dd_ftp_core::{
-    parse_new_file_failure, retry_status, ConnectionInfo, FileEntry, NewFileFailure, Protocol,
-    RemoteSession, TransferDirection, TransferJob,
+    delete_local_source, parse_new_file_failure, reconnect_offer, retry_status, ConnectionInfo,
+    FileEntry, NewFileFailure, Protocol, RemoteSession, SourceDelete, TransferDirection,
+    TransferJob, COPIED_SOURCE_RETAINED,
 };
 use dd_ftp_ftp::UnifiedFtpSession;
 use dd_ftp_protocols::SftpSession;
@@ -185,6 +186,8 @@ pub(crate) struct Runtime {
     pub mkdir_queue: VecDeque<String>,
     pub worker_active_count: usize,
     pub pending_delete: VecDeque<PendingDelete>,
+    /// Move sources whose copy committed. Paired with a following remote delete.
+    pub cleanup_jobs: VecDeque<TransferJob>,
     pub listed_dest_names: HashSet<String>,
     pub scan_delete_source: bool,
     pub edit_session: Option<PendingEdit>,
@@ -225,6 +228,7 @@ impl Runtime {
             mkdir_queue: VecDeque::new(),
             worker_active_count: 0,
             pending_delete: VecDeque::new(),
+            cleanup_jobs: VecDeque::new(),
             listed_dest_names: HashSet::new(),
             scan_delete_source: false,
             edit_session: None,
@@ -801,6 +805,14 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                     reduce(app, Action::SetStatus(status));
                     if kind == FsKind::Delete && !runtime.pending_delete.is_empty() {
                         runtime.pending_delete.pop_front();
+                        if let Some(job) = runtime.cleanup_jobs.pop_front() {
+                            if let Some(mut existing) = app.queue.dismiss_failed(job.id) {
+                                existing.source_retained = false;
+                                existing.last_error = None;
+                                reduce(app, Action::MarkTransferCompleted(existing));
+                            }
+                            reduce(app, Action::SetStatus("Source removed".to_string()));
+                        }
                     }
                     if !runtime.fs_remote {
                         request_local_list(
@@ -820,6 +832,13 @@ pub(crate) fn handle_io_message(app: &mut AppState, runtime: &mut Runtime, msg: 
                 }
                 Err(err) => {
                     if kind == FsKind::Delete {
+                        if runtime.cleanup_jobs.pop_front().is_some() {
+                            runtime.cleanup_jobs.clear();
+                            runtime.pending_delete.clear();
+                            reduce(app, Action::SetStatus(COPIED_SOURCE_RETAINED.to_string()));
+                            maybe_resume_drain(app, runtime);
+                            return;
+                        }
                         runtime.pending_delete.clear();
                     }
                     if kind == FsKind::CreateFile {
@@ -1690,8 +1709,24 @@ pub(crate) fn enqueue_pending_file(app: &mut AppState, file: PendingFile) {
 pub(crate) fn retry_transfers(app: &mut AppState, runtime: &mut Runtime, pick: RetryPick) {
     let active = app.active_connection.clone();
     let plan = app.queue.plan_retry(pick, active.as_ref());
+    let cleaning = !plan.cleanup.is_empty();
+    if cleaning {
+        settle_cleanups(app, runtime, plan.cleanup);
+    }
     if plan.recheck.is_empty() {
-        reduce(app, Action::SetStatus(retry_status(0, &plan.refused)));
+        if !cleaning {
+            if plan.cleanup_blocked.is_empty() {
+                reduce(app, Action::SetStatus(retry_status(0, &plan.refused)));
+            } else {
+                reduce(
+                    app,
+                    Action::SetStatus(format!(
+                        "{COPIED_SOURCE_RETAINED}. {}.",
+                        reconnect_offer(&plan.cleanup_blocked)
+                    )),
+                );
+            }
+        }
         return;
     }
     reduce(
@@ -1709,6 +1744,59 @@ pub(crate) fn retry_transfers(app: &mut AppState, runtime: &mut Runtime, pick: R
     }
     reduce(app, Action::SetStatus(retry_status(n, &refused)));
     drain_scan_next(app, runtime);
+}
+
+/// Delete retained move sources. Does not enqueue a transfer or list the destination.
+fn settle_cleanups(app: &mut AppState, runtime: &mut Runtime, jobs: Vec<TransferJob>) {
+    for job in jobs {
+        match job.direction {
+            TransferDirection::Upload => {
+                match delete_local_source(std::path::Path::new(&job.local_path)) {
+                    SourceDelete::Removed => {
+                        if let Some(mut existing) = app.queue.dismiss_failed(job.id) {
+                            existing.source_retained = false;
+                            existing.last_error = None;
+                            reduce(app, Action::MarkTransferCompleted(existing));
+                        }
+                        reduce(app, Action::SetStatus("Source removed".to_string()));
+                    }
+                    SourceDelete::Retained => {
+                        if let Some(existing) =
+                            app.queue.failed.iter_mut().find(|item| item.id == job.id)
+                        {
+                            existing.source_retained = true;
+                            existing.last_error = Some(COPIED_SOURCE_RETAINED.to_string());
+                        }
+                        reduce(app, Action::SetStatus(COPIED_SOURCE_RETAINED.to_string()));
+                    }
+                }
+            }
+            TransferDirection::Download => {
+                if !runtime.pending_delete.is_empty() || !runtime.cleanup_jobs.is_empty() {
+                    reduce(app, Action::SetStatus(COPIED_SOURCE_RETAINED.to_string()));
+                    continue;
+                }
+                let name = job
+                    .remote_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&job.remote_path)
+                    .to_string();
+                let path = job.remote_path.clone();
+                runtime.cleanup_jobs.push_back(job);
+                runtime.pending_delete.push_back(PendingDelete {
+                    name,
+                    path,
+                    is_dir: false,
+                    remote: true,
+                });
+                reduce(app, Action::SetStatus("Removing source".to_string()));
+            }
+        }
+    }
+    if !runtime.pending_delete.is_empty() && runtime.in_flight.is_none() {
+        crate::fs_ops::start_next_delete(app, runtime);
+    }
 }
 
 /// Move leftover scan files onto parked `queue.pending` without clearing cancel.

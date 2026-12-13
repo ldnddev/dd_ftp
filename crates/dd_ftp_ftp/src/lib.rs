@@ -14,10 +14,12 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use dd_ftp_core::{
-    create_no_follow, new_file_exists, new_file_unproven, ConnectionInfo, CoreError, EntryKind,
-    FileEntry, ProgressCb, Protocol, RemoteSession, TransferJob,
+    new_file_exists, new_file_unproven, replace_refused, staged_partial, ConnectionInfo, CoreError,
+    EntryKind, FileEntry, LocalStage, ProgressCb, Protocol, RemoteSession, TransferJob,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+#[cfg(test)]
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_rustls::rustls::{client::ServerName, ClientConfig, OwnedTrustAnchor, RootCertStore};
 use uuid::Uuid;
 
@@ -276,13 +278,16 @@ impl UnifiedFtpSession {
         F: Fn(Uuid, u64, Option<u64>) + Send + Sync + 'static,
     {
         let stream = self.stream.as_mut().context("not connected")?;
+        // A failed parent change returns before any STOR, including the partial.
         cwd_to_remote_parent(stream, job).await?;
 
         let remote_name = remote_name_from_job(job);
-        let size = transfer_size(stream, job, &remote_name).await;
+        let partial =
+            staged_partial(&remote_name, &job.id.to_string()).map_err(anyhow::Error::msg)?;
         let local_file = tokio::fs::File::open(&job.local_path)
             .await
             .with_context(|| format!("FTP upload open failed: {}", job.local_path))?;
+        let size = local_file.metadata().await.ok().map(|meta| meta.len());
 
         let mut reader = ProgressReader {
             inner: local_file,
@@ -293,12 +298,34 @@ impl UnifiedFtpSession {
             on_progress: Arc::new(on_progress),
         };
 
-        match stream.put(&remote_name, &mut reader).await {
-            Ok(()) => Ok(()),
-            Err(_) if reader.cancel.load(Ordering::Relaxed) => bail!("cancelled"),
-            Err(err) => {
-                Err(err).with_context(|| format!("FTP upload failed to {}", job.remote_path))
+        if let Err(err) = stream.put(&partial, &mut reader).await {
+            let removed = stream.rm(&partial).await;
+            if reader.cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
             }
+            if let Err(remove) = removed {
+                bail!("{err}; could not remove temp {partial}: {remove}");
+            }
+            return Err(err).with_context(|| format!("FTP upload failed to {}", job.remote_path));
+        }
+        if let Some(expected) = size {
+            if reader.transferred != expected {
+                let _ = stream.rm(&partial).await;
+                bail!(
+                    "short file: wrote {} of {expected} bytes",
+                    reader.transferred
+                );
+            }
+        }
+        match stream.rename(&partial, &remote_name).await {
+            Ok(()) => Ok(()),
+            Err(err) => match stream.rm(&partial).await {
+                Ok(()) => bail!("{}", replace_refused(&remote_name, &err.to_string())),
+                Err(remove) => bail!(
+                    "{}; could not remove temp {partial}: {remove}",
+                    replace_refused(&remote_name, &err.to_string())
+                ),
+            },
         }
     }
 
@@ -312,11 +339,13 @@ impl UnifiedFtpSession {
         F: Fn(Uuid, u64, Option<u64>) + Send + Sync + 'static,
     {
         let stream = self.stream.as_mut().context("not connected")?;
+        // A failed parent change returns before the local partial is created.
         cwd_to_remote_parent(stream, job).await?;
 
         let remote_name = remote_name_from_job(job);
         let size = transfer_size(stream, job, &remote_name).await;
         let local_path = job.local_path.clone();
+        let stage_id = job.id.to_string();
         let job_id = job.id;
         let remote_path = job.remote_path.clone();
         let on_progress = Arc::new(on_progress);
@@ -326,24 +355,48 @@ impl UnifiedFtpSession {
                 let cancel = Arc::clone(&cancel);
                 let on_progress = Arc::clone(&on_progress);
                 let local_path = local_path.clone();
+                let stage_id = stage_id.clone();
                 async move {
-                    if let Some(parent) = std::path::Path::new(&local_path).parent() {
-                        tokio::fs::create_dir_all(parent).await.with_context(|| {
-                            format!("Cannot create local parent dir: {}", parent.display())
-                        })?;
+                    let path = std::path::Path::new(&local_path);
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            tokio::fs::create_dir_all(parent).await.with_context(|| {
+                                format!("Cannot create local parent dir: {}", parent.display())
+                            })?;
+                        }
                     }
-                    let file = create_no_follow(std::path::Path::new(&local_path))
+                    let mut stage = LocalStage::begin(path, &stage_id)
                         .with_context(|| format!("Cannot write local file: {local_path}"))?;
-                    let mut file = tokio::fs::File::from_std(file);
-                    copy_with_progress(
-                        &mut reader,
-                        &mut file,
-                        &cancel,
-                        size,
-                        job_id,
-                        on_progress.as_ref(),
-                    )
-                    .await?;
+                    let mut buf = vec![0_u8; TRANSFER_CHUNK];
+                    let mut transferred = 0_u64;
+                    let mut failed: Option<anyhow::Error> = None;
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            failed = Some(anyhow::anyhow!("cancelled"));
+                            break;
+                        }
+                        let read = match reader.read(&mut buf).await {
+                            Ok(read) => read,
+                            Err(err) => {
+                                failed = Some(err.into());
+                                break;
+                            }
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        if let Err(err) = stage.write_all(&buf[..read]) {
+                            failed = Some(err.into());
+                            break;
+                        }
+                        transferred = transferred.saturating_add(read as u64);
+                        on_progress(job_id, transferred, size);
+                    }
+                    if let Some(err) = failed {
+                        let aborted = stage.abort(std::io::Error::other(err.to_string()));
+                        return Err(anyhow::anyhow!(aborted));
+                    }
+                    stage.commit(size).map_err(|err| anyhow::anyhow!(err))?;
                     Ok::<(), anyhow::Error>(())
                 }
             })
@@ -517,6 +570,7 @@ impl<R: AsyncRead + Unpin, F: Fn(Uuid, u64, Option<u64>)> AsyncRead for Progress
     }
 }
 
+#[cfg(test)]
 async fn copy_with_progress<R, W, F>(
     reader: &mut R,
     writer: &mut W,

@@ -4,7 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.10.2] - 2026-12-13
+
 ### Fixed
+- Changing directory keeps the previous listing until the new one succeeds. FTP create, upload, and download stop when the parent directory cannot be entered.
+- New File does not truncate a name that is already there. A replace keeps the current file until the new copy is complete.
+- A transfer retry stays on the site that queued it. An unchecked edit or folder scan is not queued, and a download includes every selected folder.
+- The header shows the live connection. Plain FTP says unencrypted. Dialogs, marks, and the queue use the same names.
+- Compare matches names and metadata, including case and file type. `V` hides rows that already match. Large folder scans stay responsive.
 - The Linux window launcher is named `dd_ftp GUI` in the application menu. The terminal launcher stays `dd_ftp`.
 
 ## [1.10.1] - 2026-11-28

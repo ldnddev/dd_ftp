@@ -1,6 +1,7 @@
 //! dd_ftp window. The terminal app stays `dd_ftp`; this binary is `dd_ftp-gui`.
 
 mod bookmarks;
+mod caret;
 mod files;
 mod keys;
 mod listing;

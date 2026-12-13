@@ -1,7 +1,9 @@
 //! One window: local files, bookmarks, quick connect, and the Settings sheet.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -29,9 +31,9 @@ use crate::vault::Vault;
 use crate::xfer::{self, DrainStep, XferEvent};
 use dd_ftp_storage::{AppConfig, SecretStore, SiteConfig, SiteManager};
 use gpui::{
-    App, ClickEvent, Context, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, ScrollHandle, Styled,
-    Window, div, point, prelude::*, px,
+    App, ClickEvent, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, ScrollHandle,
+    Styled, TextRun, Window, canvas, div, font, point, prelude::*, px,
 };
 use ldnddev_theme::{
     ColorField, EXTRA_MODAL_HEADER, EXTRA_SELECTION, EditorKey, EditorOutcome, Palette,
@@ -50,6 +52,8 @@ const BUSY_FRAME_MS: u128 = 150;
 const CHROME_PX: f32 = 28.0;
 const LOCAL_PAGE: usize = 10;
 const SCROLL_STEP: usize = 3;
+const FIELD_FONT: f32 = 13.0;
+const BOOKMARK_COLUMN: f32 = 360.0;
 
 /// A list the pointer can focus. Wheel moves the selection by [`SCROLL_STEP`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +66,7 @@ pub enum PointerList {
 }
 
 /// A text field the pointer can place a cursor in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FieldSlot {
     Name,
     Host,
@@ -75,10 +79,28 @@ pub enum FieldSlot {
     Rename,
 }
 
+#[derive(Clone, Copy)]
 struct FieldDrag {
     slot: FieldSlot,
+    /// Window x of the measured text, not of the click.
     origin_x: f32,
-    start: usize,
+}
+
+struct FieldHit {
+    origin_x: Cell<f32>,
+    bounds: RefCell<Vec<f32>>,
+}
+
+struct FormHits {
+    name: Rc<FieldHit>,
+    host: Rc<FieldHit>,
+    port: Rc<FieldHit>,
+    user: Rc<FieldHit>,
+    password: Rc<FieldHit>,
+    key: Rc<FieldHit>,
+    path: Rc<FieldHit>,
+    prompt: Rc<FieldHit>,
+    rename: Rc<FieldHit>,
 }
 
 #[derive(Clone, Copy)]
@@ -404,6 +426,8 @@ pub struct Shell {
     key_scroll: ScrollHandle,
     scroll_drag: Option<PointerList>,
     field_drag: Option<FieldDrag>,
+    field_hits: HashMap<FieldSlot, Rc<FieldHit>>,
+    bookmarks_collapsed: bool,
     remote_marks: HashSet<String>,
     active_connection: Option<ConnectionInfo>,
     pending_identity: Option<ConnectionInfo>,
@@ -542,6 +566,8 @@ impl Shell {
             key_scroll: ScrollHandle::new(),
             scroll_drag: None,
             field_drag: None,
+            field_hits: HashMap::new(),
+            bookmarks_collapsed: false,
             remote_marks: HashSet::new(),
             active_connection: None,
             pending_identity: None,
@@ -589,6 +615,9 @@ impl Shell {
         }
         if shell.session_auto_connect && !shell.host.value.trim().is_empty() {
             shell.start_connect(cx);
+        }
+        if shell.gui.reduced_motion {
+            cx.set_reduce_motion(true);
         }
         shell
     }
@@ -1236,16 +1265,82 @@ impl Shell {
         self.drag_scrollbar(list, fraction);
     }
 
+    fn form_hits(&mut self) -> FormHits {
+        FormHits {
+            name: self.field_hit(FieldSlot::Name),
+            host: self.field_hit(FieldSlot::Host),
+            port: self.field_hit(FieldSlot::Port),
+            user: self.field_hit(FieldSlot::User),
+            password: self.field_hit(FieldSlot::Password),
+            key: self.field_hit(FieldSlot::Key),
+            path: self.field_hit(FieldSlot::Path),
+            prompt: self.field_hit(FieldSlot::Prompt),
+            rename: self.field_hit(FieldSlot::Rename),
+        }
+    }
+
+    fn field_hit(&mut self, slot: FieldSlot) -> Rc<FieldHit> {
+        self.field_hits
+            .entry(slot)
+            .or_insert_with(|| {
+                Rc::new(FieldHit {
+                    origin_x: Cell::new(0.0),
+                    bounds: RefCell::new(vec![0.0]),
+                })
+            })
+            .clone()
+    }
+
+    /// Place the caret from a window x and the measured glyph boundaries.
+    pub fn click_field(&mut self, slot: FieldSlot, window_x: f32, extend: bool) {
+        let (origin, bounds) = self
+            .field_hits
+            .get(&slot)
+            .map(|hit| (hit.origin_x.get(), hit.bounds.borrow().clone()))
+            .unwrap_or((0.0, vec![0.0]));
+        let index = crate::caret::caret_at(&bounds, window_x - origin);
+        self.field_drag = Some(FieldDrag {
+            slot,
+            origin_x: origin,
+        });
+        self.pointer_field(slot, index, extend);
+    }
+
+    #[cfg(test)]
+    pub fn set_field_measure(&mut self, slot: FieldSlot, origin_x: f32, bounds: Vec<f32>) {
+        let hit = self.field_hit(slot);
+        hit.origin_x.set(origin_x);
+        *hit.bounds.borrow_mut() = bounds;
+    }
+
+    #[cfg(test)]
+    pub fn clipboard_text(&self) -> &str {
+        &self.test_clipboard
+    }
+
+    #[cfg(test)]
+    pub fn drag_field_x(&mut self, x: f32) {
+        self.drag_field_to(px(x));
+    }
+
+    #[cfg(test)]
+    pub fn select_host_for_test(&mut self, lo: usize, hi: usize) {
+        self.pane = Pane::Host;
+        self.host.anchor = Some(lo);
+        self.host.cursor = hi;
+    }
+
     fn drag_field_to(&mut self, x: gpui::Pixels) {
-        let Some(drag) = self.field_drag.as_ref() else {
+        let Some(drag) = self.field_drag else {
             return;
         };
-        let slot = drag.slot;
-        let origin = drag.origin_x;
-        let start = drag.start;
-        let chars = ((f32::from(x) - origin) / 7.0).round() as i32;
-        let index = (start as i32 + chars).max(0) as usize;
-        if let Some(field) = self.field_slot_mut(slot) {
+        let bounds = self
+            .field_hits
+            .get(&drag.slot)
+            .map(|hit| hit.bounds.borrow().clone())
+            .unwrap_or_else(|| vec![0.0]);
+        let index = crate::caret::caret_at(&bounds, f32::from(x) - drag.origin_x);
+        if let Some(field) = self.field_slot_mut(drag.slot) {
             field.extend_drag(index);
         }
     }
@@ -1288,14 +1383,17 @@ impl Shell {
         if !self.header_busy() {
             return None;
         }
-        let mark = Self::busy_label(Self::now_ms());
+        let mark = Self::busy_label(Self::now_ms(), self.gui.reduced_motion);
         match &self.busy_reason {
             Some(reason) => Some(format!("{mark} {reason}")),
             None => Some(mark),
         }
     }
 
-    pub fn busy_label(now_ms: u128) -> String {
+    pub fn busy_label(now_ms: u128, reduced: bool) -> String {
+        if reduced {
+            return "d_d".to_string();
+        }
         let bar = BUSY_BARS[(now_ms / BUSY_FRAME_MS) as usize % BUSY_BARS.len()];
         format!("{bar} d_d {bar}")
     }
@@ -3270,6 +3368,16 @@ impl Shell {
             }
             return;
         }
+        if key == "ctrl-c" {
+            if self.copy_focused_field(cx) {
+                return;
+            }
+            if self.cancel_is_blocked() {
+                return;
+            }
+            self.cancel_transfers();
+            return;
+        }
         if self.file_prompt.is_some() {
             self.file_prompt_key(&key);
             return;
@@ -3286,14 +3394,6 @@ impl Shell {
             self.rename_key(&key);
             return;
         }
-        if key == "ctrl-c" {
-            let help_open = self.settings_open && self.page == Page::Help;
-            if help_open || self.filter_open || self.host_key.is_some() {
-                return;
-            }
-            self.cancel_transfers();
-            return;
-        }
         if key == "ctrl-k" {
             self.report_keyring();
             return;
@@ -3302,7 +3402,7 @@ impl Shell {
             return;
         }
         if self.settings_open {
-            self.settings_key(&key);
+            self.settings_key(&key, cx);
             return;
         }
         if is_settings_toggle(&key) {
@@ -3337,6 +3437,51 @@ impl Shell {
         }
         self.handle_key(&chord(event), cx);
         cx.notify();
+    }
+
+    fn copy_focused_field(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.focused_copy_text() else {
+            return false;
+        };
+        self.test_clipboard = text.clone();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    fn focused_copy_text(&self) -> Option<String> {
+        if let Some(field) = self.file_prompt_field() {
+            return Some(copied_value(field));
+        }
+        if let Some(field) = self.rename_field.as_ref() {
+            return Some(copied_value(field));
+        }
+        if self.settings_open && self.settings_text_focused() {
+            let field = match self.session_field {
+                SettingsField::Editor => &self.session_editor,
+                SettingsField::LastLocalCwd => &self.session_last_local,
+                _ => return None,
+            };
+            return Some(copied_value(field));
+        }
+        if self.filter_open {
+            return Some(self.filter_pattern.clone());
+        }
+        if self.query_on {
+            return Some(self.query.clone());
+        }
+        if self.body_text_focused() {
+            let slot = field_slot_for(self.pane)?;
+            return self.field_slot(slot).map(copied_value);
+        }
+        None
+    }
+
+    fn cancel_is_blocked(&self) -> bool {
+        (self.settings_open && self.page == Page::Help)
+            || self.host_key.is_some()
+            || self.overwrite.is_some()
+            || self.rename_field.is_some()
+            || self.file_prompt.is_some()
     }
 
     fn paste_text(&mut self, text: &str) {
@@ -3479,6 +3624,19 @@ impl Shell {
             "enter" => self.enter_remote(cx),
             "backspace" | "h" if key != "h" || vim => self.parent_remote(cx),
             "r" => self.refresh_remote(cx),
+            "ctrl-a" => self.mark_remote_visible(),
+            "home" | "g" if key != "g" || vim => self.jump_remote(0),
+            "end" | "shift-g" if key != "shift-g" || vim => {
+                let last = self.remote_rows().len().saturating_sub(1);
+                self.jump_remote(last);
+            }
+            "pageup" | "page-up" => {
+                self.jump_remote(self.remote_index.saturating_sub(LOCAL_PAGE));
+            }
+            "pagedown" | "page-down" => {
+                let last = self.remote_rows().len().saturating_sub(1);
+                self.jump_remote((self.remote_index + LOCAL_PAGE).min(last));
+            }
             "space" => self.toggle_remote_mark(),
             "n" | "ctrl-n" => self.open_create(),
             "e" | "ctrl-alt-e" => self.open_item_rename(),
@@ -3670,6 +3828,25 @@ impl Shell {
                 self.marks.insert(entry.path_key());
             }
         }
+    }
+
+    fn mark_remote_visible(&mut self) {
+        for entry in self.remote_rows() {
+            if let Some(key) = self.remote_mark_key(&entry) {
+                self.remote_marks.insert(key);
+            }
+        }
+    }
+
+    fn jump_remote(&mut self, index: usize) {
+        let len = self.remote_rows().len();
+        if len == 0 {
+            self.remote_index = 0;
+            self.reveal(PointerList::Remote);
+            return;
+        }
+        self.remote_index = index.min(len - 1);
+        self.reveal(PointerList::Remote);
     }
 
     fn enter_local(&mut self) {
@@ -4160,7 +4337,7 @@ impl Shell {
         self.help_scroll = 0;
     }
 
-    fn settings_key(&mut self, key: &str) {
+    fn settings_key(&mut self, key: &str, cx: &mut Context<Self>) {
         if is_settings_toggle(key) {
             self.close_settings(true);
             return;
@@ -4185,7 +4362,7 @@ impl Shell {
         }
         match self.page {
             Page::Themes => self.themes_key(key),
-            Page::Window => self.window_key(key),
+            Page::Window => self.window_key(key, cx),
             Page::Session => self.session_key(key),
             Page::Help => self.help_key(key),
         }
@@ -4502,25 +4679,218 @@ impl Shell {
         }
     }
 
-    fn window_key(&mut self, key: &str) {
+    fn window_key(&mut self, key: &str, cx: &mut Context<Self>) {
         let vim = self.gui.vim_keys;
         match key {
             "escape" => self.close_settings(true),
-            "up" | "k" if key != "k" || vim => self.window_row = 0,
-            "down" | "j" if key != "j" || vim => self.window_row = 1,
-            "left" | "right" | "space" | "enter" => self.toggle_window_row(),
+            "up" | "k" if key != "k" || vim => {
+                self.window_row = self.window_row.saturating_sub(1);
+            }
+            "down" | "j" if key != "j" || vim => {
+                self.window_row = (self.window_row + 1).min(2);
+            }
+            "left" | "right" | "space" | "enter" => self.toggle_window_row(cx),
             _ => {}
         }
     }
 
-    fn toggle_window_row(&mut self) {
-        if self.window_row == 0 {
-            self.gui.density = self.gui.density.toggled();
-        } else {
-            self.gui.vim_keys = !self.gui.vim_keys;
+    fn toggle_window_row(&mut self, cx: &mut Context<Self>) {
+        match self.window_row {
+            0 => self.gui.density = self.gui.density.toggled(),
+            1 => self.gui.vim_keys = !self.gui.vim_keys,
+            _ => {
+                self.gui.reduced_motion = !self.gui.reduced_motion;
+                cx.set_reduce_motion(self.gui.reduced_motion);
+            }
         }
         if let Err(err) = prefs::save_to(&self.gui_path, &self.gui) {
             self.push_toast(format!("gui.json was not saved ({err})"));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn click_session_row(&mut self, index: usize) {
+        self.select_session_row(index);
+    }
+
+    fn select_session_row(&mut self, index: usize) {
+        self.session_field = match index {
+            0 => SettingsField::Editor,
+            1 => SettingsField::Workers,
+            2 => SettingsField::HideDotfiles,
+            3 => SettingsField::Overwrite,
+            4 => SettingsField::AutoConnect,
+            _ => SettingsField::LastLocalCwd,
+        };
+    }
+
+    fn session_focus_index(&self) -> usize {
+        match self.session_field {
+            SettingsField::Editor => 0,
+            SettingsField::Workers => 1,
+            SettingsField::HideDotfiles => 2,
+            SettingsField::Overwrite => 3,
+            SettingsField::AutoConnect => 4,
+            SettingsField::LastLocalCwd => 5,
+        }
+    }
+
+    fn session_rows(&self) -> Vec<String> {
+        let rows = [
+            format!("Editor {}", self.session_editor.value),
+            format!("Workers {}", self.session_workers),
+            format!(
+                "Hide dotfiles {}",
+                if self.session_hide_dotfiles {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+            format!("Overwrite {}", self.session_overwrite.settings_label()),
+            format!(
+                "Auto-connect {}",
+                if self.session_auto_connect {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+            format!("Last local path {}", self.session_last_local.value),
+        ];
+        let focus = self.session_focus_index();
+        rows.into_iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let mark = if index == focus { ">" } else { " " };
+                format!("{mark} {text}")
+            })
+            .collect()
+    }
+
+    fn settings_hint(&self) -> String {
+        if self.query_on || !self.query.trim().is_empty() {
+            return "Enter opens the match   Esc clears the search".to_string();
+        }
+        match self.page {
+            Page::Themes => {
+                "j/k move   Enter apply   e colors   t Global/Local   y/s save   Esc revert"
+                    .to_string()
+            }
+            Page::Window => "j/k move   Left/Right/Space/Enter toggle   Esc close".to_string(),
+            Page::Session => {
+                "Tab cycle   Left/Right/Space change   Enter save   Esc cancel".to_string()
+            }
+            Page::Help => "j/k or wheel scroll   Home/End jump   Esc close".to_string(),
+        }
+    }
+
+    fn offer_save(&self) -> bool {
+        let name = self.name.value.trim();
+        let port_ok = self
+            .port
+            .value
+            .parse::<u16>()
+            .ok()
+            .is_some_and(|port| port != 0);
+        port_ok
+            && !name.is_empty()
+            && !self.host.value.trim().is_empty()
+            && !self.user.value.trim().is_empty()
+            && !self.sites.iter().any(|site| site.name == name)
+    }
+
+    fn offer_browse_key(&self) -> bool {
+        self.private_key.value.trim().is_empty() && self.protocol != Protocol::Ftp
+    }
+
+    fn action_offers(&self) -> Vec<&'static str> {
+        let mut offers = Vec::new();
+        if !self.connected {
+            offers.push("Connect to a server");
+        }
+        if self.offer_save() {
+            offers.push("Save bookmark");
+        }
+        if self.offer_browse_key() {
+            offers.push("Browse key");
+        }
+        offers
+    }
+
+    fn transfer_label(&self, upload: bool) -> String {
+        let count = if upload {
+            self.local_action_plan().targets.len()
+        } else {
+            self.remote_action_plan().targets.len()
+        };
+        if upload {
+            format!("Upload {count}  u")
+        } else {
+            format!("Download {count}  d")
+        }
+    }
+
+    fn background_blocked(&self) -> bool {
+        self.modal_blocks_pointer()
+    }
+
+    pub fn press_labeled(&mut self, label: &str, cx: &mut Context<Self>) {
+        let background = matches!(
+            label,
+            "Connect to a server"
+                | "Save bookmark"
+                | "Browse key"
+                | "Hide bookmarks"
+                | "Show bookmarks"
+                | "Upload"
+                | "Download"
+        );
+        if background && self.background_blocked() {
+            return;
+        }
+        match label {
+            "Accept" => self.host_key_key("y", cx),
+            "Reject" => self.host_key_key("n", cx),
+            "Skip" => self.overwrite_key("s"),
+            "Overwrite" => self.overwrite_key("o"),
+            "Rename" => self.overwrite_key("r"),
+            "Abort" => self.overwrite_key("escape"),
+            "Delete" => {
+                if self.confirm_delete.is_some() {
+                    self.delete_confirmed_bookmark();
+                } else {
+                    self.file_prompt_key("y");
+                }
+            }
+            "Cancel" => {
+                if self.confirm_delete.is_some() {
+                    self.confirm_delete = None;
+                } else {
+                    self.file_prompt_key("escape");
+                }
+            }
+            "Connect to a server" => {
+                if self.host.value.trim().is_empty() || self.user.value.trim().is_empty() {
+                    self.pane = Pane::Host;
+                    self.status = "Enter the host, then Connect".to_string();
+                } else {
+                    self.connect_or_disconnect(cx);
+                }
+            }
+            "Save bookmark" => self.save_bookmark(),
+            "Browse key" => {
+                self.pane = Pane::Key;
+                self.open_key_picker();
+            }
+            "Hide bookmarks" | "Show bookmarks" => {
+                if self.connected {
+                    self.bookmarks_collapsed = !self.bookmarks_collapsed;
+                }
+            }
+            "Upload" => self.queue_upload(),
+            "Download" => self.queue_download(),
+            _ => {}
         }
     }
 
@@ -4679,6 +5049,19 @@ impl Shell {
         lines.push("dd_ftp".to_string());
         lines.push(format!("live:{}", self.live_label()));
         lines.push(format!("button:{}", self.connect_button_label()));
+        lines.push(format!("transfer:{}", self.transfer_label(true)));
+        lines.push(format!("transfer:{}", self.transfer_label(false)));
+        for offer in self.action_offers() {
+            lines.push(format!("action:{offer}"));
+        }
+        lines.push(format!(
+            "bookmarks:{}",
+            if self.bookmarks_collapsed {
+                "collapsed"
+            } else {
+                "360"
+            }
+        ));
         lines.push(format!("local-index:{}", self.local_index));
         lines.push(format!("pane:{:?}", self.pane));
         lines.push(format!("marks:{}", self.marks.len()));
@@ -4752,6 +5135,8 @@ impl Shell {
                 "host-key:{} {}:{} changed:{}",
                 prompt.fingerprint, prompt.host, prompt.port, prompt.changed
             ));
+            lines.push("prompt-button:Accept".to_string());
+            lines.push("prompt-button:Reject".to_string());
         }
         for (index, entry) in self.remote_rows().iter().enumerate() {
             let cursor = if index == self.remote_index && self.pane == Pane::Remote {
@@ -4807,6 +5192,8 @@ impl Shell {
         }
         if let Some(name) = &self.confirm_delete {
             lines.push(format!("confirm:delete {name}"));
+            lines.push("prompt-button:Delete".to_string());
+            lines.push("prompt-button:Cancel".to_string());
         }
         if self.confirm_replace.is_some() {
             lines.push(format!("confirm:replace {}", self.live_label()));
@@ -4833,12 +5220,20 @@ impl Shell {
                 "overwrite:{} newer:{newer}",
                 xfer::base_name(&file.remote_path)
             ));
+            lines.push("prompt-button:Skip".to_string());
+            lines.push("prompt-button:Overwrite".to_string());
+            lines.push("prompt-button:Rename".to_string());
+            lines.push("prompt-button:Abort".to_string());
         }
         if let Some(field) = &self.rename_field {
             lines.push(format!("rename:{}", field.value));
         }
         if let Some(line) = self.file_prompt_line() {
             lines.push(line);
+            if matches!(self.file_prompt, Some(FilePrompt::Delete { .. })) {
+                lines.push("prompt-button:Delete".to_string());
+                lines.push("prompt-button:Cancel".to_string());
+            }
         }
         if let Some(picker) = &self.key_picker {
             lines.push(format!("key-picker:{}", picker.cwd.display()));
@@ -4856,6 +5251,15 @@ impl Shell {
         lines.push(format!("key:{}", self.private_key.value));
         lines.push(format!("protocol:{}", protocol_label(self.protocol)));
         lines.push(format!("path:{}", self.path.value));
+        if let Some(slot) = field_slot_for(self.pane)
+            && let Some(field) = self.field_slot(slot)
+        {
+            let name = caret_name(slot);
+            lines.push(format!("caret:{name}:{}", field.cursor));
+            if let Some((lo, hi)) = field.selected_range() {
+                lines.push(format!("selection:{name}:{lo}-{hi}"));
+            }
+        }
         for notice in &self.toasts {
             lines.push(format!("toast:{}", notice.message));
         }
@@ -4871,6 +5275,7 @@ impl Shell {
                 self.page.name()
             };
             lines.push(format!("settings-page:{page}"));
+            lines.push(format!("settings-hint:{}", self.settings_hint()));
             lines.push("Settings".to_string());
             for (index, label) in PAGE_NAMES.iter().enumerate() {
                 let mark = if self.query.trim().is_empty() && self.page.index() == index {
@@ -4891,33 +5296,15 @@ impl Shell {
                             "Vim keys {}",
                             if self.gui.vim_keys { "on" } else { "off" }
                         ));
+                        lines.push(format!(
+                            "Reduced motion {}",
+                            if self.gui.reduced_motion { "on" } else { "off" }
+                        ));
                         lines.push("Comfortable".to_string());
                         lines.push("Compact".to_string());
                     }
                     Page::Session => {
-                        lines.push(format!("Editor {}", self.session_editor.value));
-                        lines.push(format!("Workers {}", self.session_workers));
-                        lines.push(format!(
-                            "Hide dotfiles {}",
-                            if self.session_hide_dotfiles {
-                                "on"
-                            } else {
-                                "off"
-                            }
-                        ));
-                        lines.push(format!(
-                            "Overwrite {}",
-                            self.session_overwrite.settings_label()
-                        ));
-                        lines.push(format!(
-                            "Auto-connect {}",
-                            if self.session_auto_connect {
-                                "on"
-                            } else {
-                                "off"
-                            }
-                        ));
-                        lines.push(format!("Last local path {}", self.session_last_local.value));
+                        lines.extend(self.session_rows());
                     }
                     Page::Help => {
                         lines.push(format!("help-scroll:{}", self.help_scroll));
@@ -5079,9 +5466,6 @@ impl Shell {
     }
 
     fn file_prompt_key(&mut self, key: &str) {
-        if key == "ctrl-c" {
-            return;
-        }
         let Some(prompt) = self.file_prompt.take() else {
             return;
         };
@@ -5928,8 +6312,9 @@ impl Focusable for Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_jobs();
+        let hits = self.form_hits();
         if self.quit && self.quit_runtime {
             cx.quit();
         }
@@ -6003,13 +6388,7 @@ impl Render for Shell {
                 )
             })
             .collect();
-        let name = self.name.value.clone();
-        let host = self.host.value.clone();
-        let port = self.port.value.clone();
-        let user = self.user.value.clone();
         let pass = mask(&self.password.value);
-        let key = self.private_key.value.clone();
-        let path_field = self.path.value.clone();
         let protocol = protocol_label(self.protocol).to_string();
         let remote_marked = self.remote_marks.len();
         let remote_title = if self.connected {
@@ -6094,7 +6473,6 @@ impl Render for Shell {
                 xfer::base_name(&file.remote_path)
             )
         });
-        let rename_label = self.rename_field.as_ref().map(|field| field.value.clone());
         let file_prompt = self.file_prompt_message();
         let picker_rows = self.key_picker.as_ref().map(|picker| {
             let rows = picker
@@ -6165,6 +6543,26 @@ impl Render for Shell {
             );
         }
 
+        let connected = self.connected;
+        let bookmarks_collapsed = self.bookmarks_collapsed && connected;
+        let offers = self.action_offers();
+        let upload_label = self.transfer_label(true);
+        let download_label = self.transfer_label(false);
+        let name_field = editor_snap(&self.name);
+        let host_field = editor_snap(&self.host);
+        let port_field = editor_snap(&self.port);
+        let user_field = editor_snap(&self.user);
+        let pass_field = EditorSnap {
+            value: pass.clone(),
+            cursor: self.password.cursor,
+            selection: self.password.selected_range(),
+        };
+        let key_field = editor_snap(&self.private_key);
+        let path_snap = editor_snap(&self.path);
+        let prompt_snap = self.file_prompt_field().map(editor_snap);
+        let rename_snap = self.rename_field.as_ref().map(editor_snap);
+        let file_delete = matches!(self.file_prompt, Some(FilePrompt::Delete { .. }));
+
         let mut bookmarks = div().flex().flex_col();
         if sites.is_empty() {
             bookmarks = bookmarks.child(
@@ -6192,6 +6590,9 @@ impl Render for Shell {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+                            if shell.modal_blocks_pointer() {
+                                return;
+                            }
                             shell.pane = Pane::Bookmarks;
                             shell.bookmark_index = index;
                             if event.click_count >= 2 {
@@ -6290,55 +6691,38 @@ impl Render for Shell {
                             title: &remote_title,
                             segments: &remote_segments,
                             rows: &remote_rows,
+                            offers: &offers,
+                            upload: &upload_label,
+                            download: &download_label,
                             row_h: row,
                             paint,
                             pane,
                             scroll: &remote_scroll,
                         },
                     ))
-                    .child(
-                        div()
-                            .w(px(360.0))
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .bg(paint.panel)
-                            .child(
-                                div()
-                                    .h(px(row))
-                                    .px(px(8.0))
-                                    .flex()
-                                    .items_center()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Bookmarks"),
-                            )
-                            .child(
-                                div()
-                                    .id("bookmarks")
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .overflow_y_scroll()
-                                    .child(bookmarks),
-                            )
-                            .child(connect_form(
-                                cx,
-                                &ConnectFields {
-                                    name: &name,
-                                    host: &host,
-                                    port: &port,
-                                    user: &user,
-                                    pass: &pass,
-                                    key: &key,
-                                    protocol: &protocol,
-                                    path: &path_field,
-                                },
-                                button_label,
-                                row,
-                                paint,
-                                pane,
-                            )),
-                    ),
+                    .child(bookmark_side(
+                        window,
+                        cx,
+                        bookmarks,
+                        Side {
+                            collapsed: bookmarks_collapsed,
+                            connected,
+                            fields: &ConnectFields {
+                                name: &name_field,
+                                host: &host_field,
+                                port: &port_field,
+                                user: &user_field,
+                                pass: &pass_field,
+                                key: &key_field,
+                                protocol: &protocol,
+                                path: &path_snap,
+                                offers: &offers,
+                            },
+                            hits: &hits,
+                            button: button_label,
+                            chrome: Chrome { row, paint, pane },
+                        },
+                    )),
             );
         for (index, message) in toasts.iter().enumerate() {
             column = column.child(
@@ -6368,11 +6752,19 @@ impl Render for Shell {
         if let Some(message) = overwrite_label {
             column = column.child(overwrite_box(cx, &message, paint));
         }
-        if let Some(name) = rename_label {
-            column = column.child(rename_box(cx, &name, paint));
+        if let Some(snap) = &rename_snap {
+            column = column.child(rename_box(window, cx, snap, hits.rename.clone(), paint));
         }
         if let Some(message) = file_prompt {
-            column = column.child(file_prompt_box(cx, &message, paint));
+            column = column.child(file_prompt_box(
+                window,
+                cx,
+                &message,
+                prompt_snap.as_ref(),
+                file_delete,
+                hits.prompt.clone(),
+                paint,
+            ));
         }
         if let Some((cwd, rows)) = picker_rows {
             column = column.child(key_picker_box(cx, &cwd, &rows, paint, &self.key_scroll));
@@ -6415,6 +6807,8 @@ struct SettingsView {
     page_name: String,
     nav_on: Option<usize>,
     hint: String,
+    reduced: String,
+    session_focus: usize,
     theme_rows: Vec<(usize, String, bool)>,
     editor: bool,
     direct_editor: bool,
@@ -6466,8 +6860,12 @@ impl Shell {
         SettingsView {
             page_name,
             nav_on: self.query.trim().is_empty().then_some(self.page.index()),
-            hint: "j/k move   Enter apply   e colors   t Global/Local   y/s save   Esc revert"
-                .to_string(),
+            hint: self.settings_hint(),
+            reduced: format!(
+                "Reduced motion {}",
+                if self.gui.reduced_motion { "on" } else { "off" }
+            ),
+            session_focus: self.session_focus_index(),
             theme_rows,
             editor: self.editor.is_some(),
             direct_editor: self.direct_editor,
@@ -6478,28 +6876,7 @@ impl Shell {
             density: format!("Density {}", self.gui.density.label()),
             vim: format!("Vim keys {}", if self.gui.vim_keys { "on" } else { "off" }),
             window_row: self.window_row,
-            session: vec![
-                format!("Editor {}", self.session_editor.value),
-                format!("Workers {}", self.session_workers),
-                format!(
-                    "Hide dotfiles {}",
-                    if self.session_hide_dotfiles {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
-                format!("Overwrite {}", self.session_overwrite.settings_label()),
-                format!(
-                    "Auto-connect {}",
-                    if self.session_auto_connect {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
-                format!("Last local path {}", self.session_last_local.value),
-            ],
+            session: self.session_rows(),
             help: shortcuts::lines(),
             query: self.query.clone(),
         }
@@ -6602,6 +6979,9 @@ fn local_path_bar(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+                        if shell.modal_blocks_pointer() {
+                            return;
+                        }
                         shell.activate_path_segment(index, event.click_count >= 2);
                         cx.stop_propagation();
                         cx.notify();
@@ -6714,26 +7094,161 @@ fn column_header(row_h: f32, paint: Paint) -> gpui::Div {
         .child(name_size_modified(&header, paint))
 }
 
-struct ConnectFields<'a> {
-    name: &'a str,
-    host: &'a str,
-    port: &'a str,
-    user: &'a str,
-    pass: &'a str,
-    key: &'a str,
-    protocol: &'a str,
-    path: &'a str,
+struct EditorSnap {
+    value: String,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
 }
 
-fn connect_form(
-    cx: &mut Context<Shell>,
-    fields: &ConnectFields<'_>,
-    button: &str,
+fn editor_snap(field: &TextField) -> EditorSnap {
+    EditorSnap {
+        value: field.value.clone(),
+        cursor: field.cursor,
+        selection: field.selected_range(),
+    }
+}
+
+struct ConnectFields<'a> {
+    name: &'a EditorSnap,
+    host: &'a EditorSnap,
+    port: &'a EditorSnap,
+    user: &'a EditorSnap,
+    pass: &'a EditorSnap,
+    key: &'a EditorSnap,
+    protocol: &'a str,
+    path: &'a EditorSnap,
+    offers: &'a [&'static str],
+}
+
+#[derive(Clone, Copy)]
+struct Chrome {
     row: f32,
     paint: Paint,
     pane: Pane,
+}
+
+struct Side<'a> {
+    collapsed: bool,
+    connected: bool,
+    fields: &'a ConnectFields<'a>,
+    hits: &'a FormHits,
+    button: &'a str,
+    chrome: Chrome,
+}
+
+struct FieldSpec<'a> {
+    label: &'a str,
+    which: Pane,
+    slot: FieldSlot,
+    snap: &'a EditorSnap,
+    hit: Rc<FieldHit>,
+}
+
+struct Measured<'a> {
+    value: &'a str,
+    slot: FieldSlot,
+    focused: bool,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    hit: Rc<FieldHit>,
+    paint: Paint,
+}
+
+fn snap_measured<'a>(
+    snap: &'a EditorSnap,
+    slot: FieldSlot,
+    focused: bool,
+    hit: Rc<FieldHit>,
+    paint: Paint,
+) -> Measured<'a> {
+    Measured {
+        value: &snap.value,
+        slot,
+        focused,
+        cursor: snap.cursor,
+        selection: snap.selection,
+        hit,
+        paint,
+    }
+}
+
+fn bookmark_side(
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+    bookmarks: gpui::Div,
+    side: Side<'_>,
 ) -> gpui::Div {
+    let paint = side.chrome.paint;
+    if side.collapsed {
+        return div()
+            .w(px(28.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(paint.panel)
+            .child(action_button(
+                cx,
+                "show-bookmarks",
+                "Show bookmarks".to_string(),
+                "Show bookmarks",
+                paint,
+            ));
+    }
+    let mut header = div()
+        .h(px(side.chrome.row))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .font_weight(FontWeight::BOLD)
+        .child("Bookmarks".to_string());
+    if side.connected {
+        header = header.child(div().flex_1()).child(action_button(
+            cx,
+            "hide-bookmarks",
+            "Hide bookmarks".to_string(),
+            "Hide bookmarks",
+            paint,
+        ));
+    }
     div()
+        .w(px(BOOKMARK_COLUMN))
+        .h_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(paint.panel)
+        .child(header)
+        .child(
+            div()
+                .id("bookmarks")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .child(bookmarks),
+        )
+        .child(connect_form(window, cx, side))
+}
+
+fn connect_form(window: &mut Window, cx: &mut Context<Shell>, side: Side<'_>) -> gpui::Div {
+    let Side {
+        fields,
+        hits,
+        button,
+        chrome,
+        ..
+    } = side;
+    let paint = chrome.paint;
+    let row = chrome.row;
+    let pane = chrome.pane;
+    let field = |label, which, slot, snap, hit| FieldSpec {
+        label,
+        which,
+        slot,
+        snap,
+        hit,
+    };
+    let mut form = div()
         .flex()
         .flex_col()
         .gap(px(4.0))
@@ -6741,60 +7256,78 @@ fn connect_form(
         .border_t_1()
         .border_color(paint.border)
         .child(field_row(
+            window,
             cx,
-            "Name",
-            fields.name,
-            Pane::Name,
-            pane,
-            row,
-            paint,
+            field(
+                "Name",
+                Pane::Name,
+                FieldSlot::Name,
+                fields.name,
+                hits.name.clone(),
+            ),
+            chrome,
         ))
         .child(field_row(
+            window,
             cx,
-            "Host",
-            fields.host,
-            Pane::Host,
-            pane,
-            row,
-            paint,
+            field(
+                "Host",
+                Pane::Host,
+                FieldSlot::Host,
+                fields.host,
+                hits.host.clone(),
+            ),
+            chrome,
         ))
         .child(field_row(
+            window,
             cx,
-            "Port",
-            fields.port,
-            Pane::Port,
-            pane,
-            row,
-            paint,
+            field(
+                "Port",
+                Pane::Port,
+                FieldSlot::Port,
+                fields.port,
+                hits.port.clone(),
+            ),
+            chrome,
         ))
         .child(field_row(
+            window,
             cx,
-            "User",
-            fields.user,
-            Pane::User,
-            pane,
-            row,
-            paint,
+            field(
+                "User",
+                Pane::User,
+                FieldSlot::User,
+                fields.user,
+                hits.user.clone(),
+            ),
+            chrome,
         ))
         .child(field_row(
+            window,
             cx,
-            "Password",
-            fields.pass,
-            Pane::Password,
-            pane,
-            row,
-            paint,
+            field(
+                "Password",
+                Pane::Password,
+                FieldSlot::Password,
+                fields.pass,
+                hits.password.clone(),
+            ),
+            chrome,
         ))
         .child(field_row(
+            window,
             cx,
-            "Private key",
-            fields.key,
-            Pane::Key,
-            pane,
-            row,
-            paint,
+            field(
+                "Private key",
+                Pane::Key,
+                FieldSlot::Key,
+                fields.key,
+                hits.key.clone(),
+            ),
+            chrome,
         ))
-        .child(field_row(
+        .child(plain_row(
             cx,
             "Protocol",
             fields.protocol,
@@ -6804,35 +7337,74 @@ fn connect_form(
             paint,
         ))
         .child(field_row(
+            window,
             cx,
-            "Path",
-            fields.path,
-            Pane::Path,
-            pane,
-            row,
+            field(
+                "Path",
+                Pane::Path,
+                FieldSlot::Path,
+                fields.path,
+                hits.path.clone(),
+            ),
+            chrome,
+        ));
+    for (index, offer) in fields.offers.iter().enumerate() {
+        form = form.child(action_button(
+            cx,
+            ("form-offer", index),
+            (*offer).to_string(),
+            offer,
             paint,
-        ))
-        .child(
-            div()
-                .id("connect-button")
-                .h(px(row))
-                .px(px(8.0))
-                .mt(px(4.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .bg(paint.selected)
-                .child(button.to_string())
-                .on_click(cx.listener(|shell, _: &ClickEvent, _, cx| {
+        ));
+    }
+    form.child(
+        div()
+            .id("connect-button")
+            .h(px(row))
+            .px(px(8.0))
+            .mt(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .bg(paint.selected)
+            .child(button.to_string())
+            .on_click(cx.listener(|shell, _: &ClickEvent, _, cx| {
+                if !shell.modal_blocks_pointer() {
                     shell.connect_or_disconnect(cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                })),
-        )
+                }
+                cx.stop_propagation();
+                cx.notify();
+            })),
+    )
 }
 
-fn field_row(
+fn action_button(
+    cx: &mut Context<Shell>,
+    id: impl Into<gpui::ElementId>,
+    text: String,
+    action: &'static str,
+    paint: Paint,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(28.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .bg(paint.raised)
+        .border_1()
+        .border_color(paint.border)
+        .child(text)
+        .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
+            shell.press_labeled(action, cx);
+            cx.stop_propagation();
+            cx.notify();
+        }))
+}
+
+fn plain_row(
     cx: &mut Context<Shell>,
     label: &str,
     value: &str,
@@ -6853,21 +7425,8 @@ fn field_row(
         .when(on, |row| row.bg(paint.selected))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
-                let slot = field_slot_for(which);
+            cx.listener(move |shell, _: &MouseDownEvent, _, cx| {
                 shell.pane = which;
-                if let Some(slot) = slot {
-                    let start = shell
-                        .field_slot(slot)
-                        .map(|field| field.cursor)
-                        .unwrap_or(0);
-                    shell.field_drag = Some(FieldDrag {
-                        slot,
-                        origin_x: f32::from(event.position.x),
-                        start,
-                    });
-                    shell.pointer_field(slot, start, false);
-                }
                 cx.stop_propagation();
                 cx.notify();
             }),
@@ -6881,10 +7440,194 @@ fn field_row(
         .child(value.to_string())
 }
 
+fn field_row(
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+    field: FieldSpec<'_>,
+    chrome: Chrome,
+) -> gpui::Stateful<gpui::Div> {
+    let on = chrome.pane == field.which;
+    let which = field.which;
+    div()
+        .id(field.label.to_string())
+        .h(px(chrome.row))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .cursor_pointer()
+        .when(on, |row| row.bg(chrome.paint.selected))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _: &MouseDownEvent, _, cx| {
+                shell.pane = which;
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .w(px(96.0))
+                .text_color(chrome.paint.secondary)
+                .child(field.label.to_string()),
+        )
+        .child(measured_value(
+            window,
+            cx,
+            snap_measured(field.snap, field.slot, on, field.hit, chrome.paint),
+        ))
+}
+
+/// Glyph boundaries for `text` at the field font. Empty text is a single origin.
+fn measure_text(window: &Window, text: &str) -> Vec<f32> {
+    if text.is_empty() {
+        return vec![0.0];
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: font(".SystemUIFont"),
+        color: gpui::Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let layout = window
+        .text_system()
+        .layout_line(text, px(FIELD_FONT), &[run], None);
+    crate::caret::char_bounds(text, |byte| f32::from(layout.x_for_index(byte)))
+}
+
+fn measured_value(
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+    measured: Measured<'_>,
+) -> gpui::Stateful<gpui::Div> {
+    let Measured {
+        value,
+        slot,
+        focused,
+        cursor,
+        selection,
+        hit,
+        paint,
+    } = measured;
+    let bounds = measure_text(window, value);
+    *hit.bounds.borrow_mut() = bounds.clone();
+    let caret_x = bounds.get(cursor).copied().unwrap_or(0.0);
+    let highlight = selection.and_then(|(lo, hi)| {
+        let left = *bounds.get(lo)?;
+        let right = *bounds.get(hi)?;
+        Some((left, (right - left).max(0.0)))
+    });
+    let origin = hit.clone();
+    let mut value_el = div()
+        .id(field_value_id(slot))
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .relative()
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    origin.origin_x.set(f32::from(bounds.origin.x));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        );
+    if focused && let Some((left, width)) = highlight {
+        value_el = value_el.child(
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(0.0))
+                .w(px(width))
+                .h_full()
+                .bg(paint.selected),
+        );
+    }
+    if focused {
+        value_el = value_el.child(
+            div()
+                .absolute()
+                .left(px(caret_x))
+                .top(px(4.0))
+                .w(px(1.0))
+                .h(px(16.0))
+                .bg(paint.text),
+        );
+    }
+    value_el.child(value.to_string()).on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+            shell.click_field(slot, f32::from(event.position.x), event.modifiers.shift);
+            cx.stop_propagation();
+            cx.notify();
+        }),
+    )
+}
+
+fn remote_actions(
+    cx: &mut Context<Shell>,
+    offers: &[&'static str],
+    upload: &str,
+    download: &str,
+    paint: Paint,
+) -> gpui::Div {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(4.0))
+        .px(px(8.0))
+        .py(px(4.0));
+    for (index, offer) in offers.iter().enumerate() {
+        row = row.child(action_button(
+            cx,
+            ("remote-offer", index),
+            (*offer).to_string(),
+            offer,
+            paint,
+        ));
+    }
+    row.child(action_button(
+        cx,
+        "remote-upload",
+        upload.to_string(),
+        "Upload",
+        paint,
+    ))
+    .child(action_button(
+        cx,
+        "remote-download",
+        download.to_string(),
+        "Download",
+        paint,
+    ))
+}
+
+fn field_value_id(slot: FieldSlot) -> &'static str {
+    match slot {
+        FieldSlot::Name => "field-name",
+        FieldSlot::Host => "field-host",
+        FieldSlot::Port => "field-port",
+        FieldSlot::User => "field-user",
+        FieldSlot::Password => "field-pass",
+        FieldSlot::Key => "field-key",
+        FieldSlot::Path => "field-path",
+        FieldSlot::Prompt => "field-prompt",
+        FieldSlot::Rename => "field-rename",
+    }
+}
+
 struct RemoteColumn<'a> {
     title: &'a str,
     segments: &'a [listing::PathSegment],
     rows: &'a [ListedRow],
+    offers: &'a [&'static str],
+    upload: &'a str,
+    download: &'a str,
     row_h: f32,
     paint: Paint,
     pane: Pane,
@@ -6896,6 +7639,9 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
         title,
         segments,
         rows,
+        offers,
+        upload,
+        download,
         row_h: row,
         paint,
         pane,
@@ -6915,17 +7661,6 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
             cx.stop_propagation();
             cx.notify();
         }));
-    if rows.is_empty() {
-        list = list.child(
-            div()
-                .h(px(row))
-                .px(px(8.0))
-                .flex()
-                .items_center()
-                .text_color(paint.secondary)
-                .child("Disconnected"),
-        );
-    }
     for row_entry in rows {
         let index = row_entry.index;
         let on = row_entry.selected;
@@ -6979,6 +7714,7 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
                 .font_weight(FontWeight::BOLD)
                 .child(title.to_string()),
         )
+        .child(remote_actions(cx, offers, upload, download, paint))
         .child(column_header(row, paint))
         .child(
             div()
@@ -7020,6 +7756,9 @@ fn remote_path_bar(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+                        if shell.modal_blocks_pointer() {
+                            return;
+                        }
                         shell.activate_remote_segment(index, event.click_count >= 2, cx);
                         cx.stop_propagation();
                         cx.notify();
@@ -7092,6 +7831,26 @@ fn host_key_box(cx: &mut Context<Shell>, message: &str, paint: Paint) -> gpui::S
         }))
         .child(message.to_string())
         .child("y accepts and appends known_hosts. n or Esc rejects.")
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(action_button(
+                    cx,
+                    "host-key-accept",
+                    "Accept".to_string(),
+                    "Accept",
+                    paint,
+                ))
+                .child(action_button(
+                    cx,
+                    "host-key-reject",
+                    "Reject".to_string(),
+                    "Reject",
+                    paint,
+                )),
+        )
 }
 
 fn queue_strip(
@@ -7184,11 +7943,15 @@ fn type_prompt_field(key: &str, field: &mut TextField) {
 }
 
 fn file_prompt_box(
+    window: &mut Window,
     cx: &mut Context<Shell>,
     message: &str,
+    field: Option<&EditorSnap>,
+    delete_buttons: bool,
+    hit: Rc<FieldHit>,
     paint: Paint,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
+    let mut box_el = div()
         .id("file-prompt")
         .absolute()
         .top(px(80.0))
@@ -7202,23 +7965,40 @@ fn file_prompt_box(
         .border_1()
         .border_color(paint.border)
         .occlude()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, event: &MouseDownEvent, _, cx| {
-                let start = shell.file_prompt_field().map(|field| field.cursor);
-                if let Some(start) = start {
-                    shell.field_drag = Some(FieldDrag {
-                        slot: FieldSlot::Prompt,
-                        origin_x: f32::from(event.position.x),
-                        start,
-                    });
-                    shell.pointer_field(FieldSlot::Prompt, start, false);
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        )
-        .child(message.to_string())
+        .on_click(cx.listener(|_shell, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+        }))
+        .child(message.to_string());
+    if let Some(field) = field {
+        box_el = box_el.child(measured_value(
+            window,
+            cx,
+            snap_measured(field, FieldSlot::Prompt, true, hit, paint),
+        ));
+    }
+    if delete_buttons {
+        box_el = box_el.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(action_button(
+                    cx,
+                    "file-delete",
+                    "Delete".to_string(),
+                    "Delete",
+                    paint,
+                ))
+                .child(action_button(
+                    cx,
+                    "file-cancel",
+                    "Cancel".to_string(),
+                    "Cancel",
+                    paint,
+                )),
+        );
+    }
+    box_el
 }
 
 fn overwrite_box(
@@ -7244,9 +8024,49 @@ fn overwrite_box(
             cx.stop_propagation();
         }))
         .child(message.to_string())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(action_button(
+                    cx,
+                    "overwrite-skip",
+                    "Skip".to_string(),
+                    "Skip",
+                    paint,
+                ))
+                .child(action_button(
+                    cx,
+                    "overwrite-replace",
+                    "Overwrite".to_string(),
+                    "Overwrite",
+                    paint,
+                ))
+                .child(action_button(
+                    cx,
+                    "overwrite-rename",
+                    "Rename".to_string(),
+                    "Rename",
+                    paint,
+                ))
+                .child(action_button(
+                    cx,
+                    "overwrite-abort",
+                    "Abort".to_string(),
+                    "Abort",
+                    paint,
+                )),
+        )
 }
 
-fn rename_box(cx: &mut Context<Shell>, name: &str, paint: Paint) -> gpui::Stateful<gpui::Div> {
+fn rename_box(
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+    field: &EditorSnap,
+    hit: Rc<FieldHit>,
+    paint: Paint,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id("overwrite-rename")
         .absolute()
@@ -7261,25 +8081,15 @@ fn rename_box(cx: &mut Context<Shell>, name: &str, paint: Paint) -> gpui::Statef
         .border_1()
         .border_color(paint.border)
         .occlude()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, event: &MouseDownEvent, _, cx| {
-                let start = shell
-                    .rename_field
-                    .as_ref()
-                    .map(|field| field.cursor)
-                    .unwrap_or(0);
-                shell.field_drag = Some(FieldDrag {
-                    slot: FieldSlot::Rename,
-                    origin_x: f32::from(event.position.x),
-                    start,
-                });
-                shell.pointer_field(FieldSlot::Rename, start, false);
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        )
-        .child(format!("Rename to {name}"))
+        .on_click(cx.listener(|_shell, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+        }))
+        .child("Rename to")
+        .child(measured_value(
+            window,
+            cx,
+            snap_measured(field, FieldSlot::Rename, true, hit, paint),
+        ))
         .child("Enter saves the name. Esc returns to the overwrite prompt.")
 }
 
@@ -7303,6 +8113,26 @@ fn delete_box(cx: &mut Context<Shell>, name: &str, paint: Paint) -> gpui::Statef
         }))
         .child(format!("Delete bookmark '{name}'?"))
         .child("y deletes it. n or Esc cancels.")
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(action_button(
+                    cx,
+                    "bookmark-delete",
+                    "Delete".to_string(),
+                    "Delete",
+                    paint,
+                ))
+                .child(action_button(
+                    cx,
+                    "bookmark-cancel",
+                    "Cancel".to_string(),
+                    "Cancel",
+                    paint,
+                )),
+        )
 }
 
 fn key_picker_box(
@@ -7509,7 +8339,7 @@ fn settings_panel(
     } else if settings.page_name == "Window" {
         scroll_el = scroll_el.child(window_column(cx, settings, paint));
     } else if settings.page_name == "Session" {
-        scroll_el = scroll_el.child(session_column(settings, row, paint));
+        scroll_el = scroll_el.child(session_column(cx, settings, row, paint));
     } else if settings.page_name == "Help" {
         scroll_el = scroll_el.child(help_column(settings, paint));
     } else {
@@ -7647,6 +8477,14 @@ fn window_column(cx: &mut Context<Shell>, settings: &SettingsView, paint: Paint)
             1,
             paint,
         ))
+        .child(option_box(
+            cx,
+            "Reduced motion",
+            &settings.reduced,
+            settings.window_row == 2,
+            2,
+            paint,
+        ))
 }
 
 fn option_box(
@@ -7665,7 +8503,7 @@ fn option_box(
         .when(on, |row| row.bg(paint.selected))
         .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
             shell.window_row = row;
-            shell.toggle_window_row();
+            shell.toggle_window_row(cx);
             cx.stop_propagation();
             cx.notify();
         }))
@@ -7684,16 +8522,30 @@ fn option_box(
         .child(div().p(px(8.0)).child(value.to_string()))
 }
 
-fn session_column(settings: &SettingsView, row: f32, paint: Paint) -> gpui::Div {
+fn session_column(
+    cx: &mut Context<Shell>,
+    settings: &SettingsView,
+    row: f32,
+    paint: Paint,
+) -> gpui::Div {
+    let focus = settings.session_focus;
     let mut col = div().flex().flex_col().p(px(8.0));
-    for line in &settings.session {
+    for (index, line) in settings.session.iter().enumerate() {
         col = col.child(
             div()
+                .id(("session-row", index))
                 .h(px(row))
                 .flex()
                 .items_center()
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .cursor_pointer()
+                .when(index == focus, |row| row.bg(paint.selected))
+                .on_click(cx.listener(move |shell, _: &ClickEvent, _, cx| {
+                    shell.select_session_row(index);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
                 .child(line.clone()),
         );
     }
@@ -7706,7 +8558,7 @@ fn session_column(settings: &SettingsView, row: f32, paint: Paint) -> gpui::Div 
     .child(
         div()
             .text_color(paint.secondary)
-            .child("Tab cycle | Left/Right/Space change | Enter save | Esc cancel"),
+            .child(settings.hint.clone()),
     )
 }
 
@@ -7781,6 +8633,30 @@ fn nav_entry(name: &str, path: &str) -> FileEntry {
 
 fn mask(value: &str) -> String {
     "*".repeat(value.chars().count())
+}
+
+fn copied_value(field: &TextField) -> String {
+    if let Some((lo, hi)) = field.selected_range() {
+        field.value.chars().skip(lo).take(hi - lo).collect()
+    } else {
+        field.value.clone()
+    }
+}
+
+/// Dump name for a caret. Never the word "password".
+#[cfg(test)]
+fn caret_name(slot: FieldSlot) -> &'static str {
+    match slot {
+        FieldSlot::Name => "name",
+        FieldSlot::Host => "host",
+        FieldSlot::Port => "port",
+        FieldSlot::User => "user",
+        FieldSlot::Password => "pass",
+        FieldSlot::Key => "key",
+        FieldSlot::Path => "path",
+        FieldSlot::Prompt => "prompt",
+        FieldSlot::Rename => "rename",
+    }
 }
 
 fn protocol_label(protocol: Protocol) -> &'static str {

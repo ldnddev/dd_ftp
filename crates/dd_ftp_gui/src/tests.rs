@@ -2731,3 +2731,360 @@ fn site_switch_during_a_scan_counts_the_scan_and_cancel_leaves_it(cx: &mut TestA
         );
     });
 }
+
+fn type_chars(shell: &mut Shell, cx: &mut gpui::Context<Shell>, text: &str) {
+    for ch in text.chars() {
+        shell.handle_key(&ch.to_string(), cx);
+    }
+}
+
+fn remote_cursor(text: &str) -> Option<usize> {
+    text.lines()
+        .filter(|line| line.starts_with("remote-row:"))
+        .position(|line| line.starts_with("remote-row:>"))
+}
+
+#[gpui::test]
+fn empty_window_offers_connect_without_opening_help(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("payload.txt"), b"payload-bytes").unwrap();
+    let tree = trusted_tree();
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        let text = shell.visible_text();
+        assert!(text.contains("button:Connect"), "{text}");
+        assert!(text.contains("action:Connect to a server"), "{text}");
+        assert!(text.contains("action:Browse key"), "{text}");
+        assert!(text.contains("transfer:Upload "), "{text}");
+        assert!(text.contains("  u"), "{text}");
+        assert!(text.contains("transfer:Download "), "{text}");
+        assert!(text.contains("  d"), "{text}");
+        assert!(text.contains("bookmarks:360"), "{text}");
+        assert!(!text.contains("settings-panel"), "{text}");
+        assert!(text.contains("remote:disconnected"), "{text}");
+
+        shell.press_labeled("Hide bookmarks", cx);
+        assert!(shell.visible_text().contains("bookmarks:360"));
+
+        shell.press_labeled("Connect to a server", cx);
+        let asked = shell.visible_text();
+        assert!(asked.contains("pane:Host"), "{asked}");
+        assert!(
+            asked.contains("status:Enter the host, then Connect"),
+            "{asked}"
+        );
+        assert!(!asked.contains("password"), "{asked}");
+
+        type_chars(shell, cx, "files.example");
+        shell.handle_key("tab", cx);
+        shell.handle_key("tab", cx);
+        type_chars(shell, cx, "ada");
+        shell.handle_key("shift-tab", cx);
+        shell.handle_key("shift-tab", cx);
+        shell.handle_key("shift-tab", cx);
+        type_chars(shell, cx, "desk");
+        let ready = shell.visible_text();
+        assert!(ready.contains("action:Save bookmark"), "{ready}");
+        assert!(ready.contains("host:files.example"), "{ready}");
+        assert!(ready.contains("name:desk"), "{ready}");
+
+        shell.press_labeled("Connect to a server", cx);
+        let connected = until(shell, "Connected via SFTP");
+        assert!(connected.contains("button:Disconnect"), "{connected}");
+        assert!(
+            !connected.contains("action:Connect to a server"),
+            "{connected}"
+        );
+        assert!(!connected.contains("settings-panel"), "{connected}");
+
+        shell.press_labeled("Hide bookmarks", cx);
+        assert!(
+            shell.visible_text().contains("bookmarks:collapsed"),
+            "{}",
+            shell.visible_text()
+        );
+        shell.press_labeled("Show bookmarks", cx);
+        assert!(shell.visible_text().contains("bookmarks:360"));
+
+        for _ in 0..3 {
+            shell.handle_key("shift-tab", cx);
+        }
+        shell.handle_key("down", cx);
+        shell.handle_key("down", cx);
+        let labeled = shell.visible_text();
+        assert!(labeled.contains("transfer:Upload 1  u"), "{labeled}");
+        shell.press_labeled("Upload", cx);
+        let uploaded = until(shell, "upload complete");
+        assert!(uploaded.contains("toast:upload complete"), "{uploaded}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/payload.txt"),
+            Some(b"payload-bytes".as_slice())
+        );
+    });
+}
+
+#[gpui::test]
+fn pointer_host_edit_matches_the_keyboard_and_copies_the_selection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = mount(cx, opts(dir.path()));
+    shell.update(cx, |shell, cx| {
+        shell.press_labeled("Connect to a server", cx);
+        type_chars(shell, cx, "ab");
+        shell.handle_key("left", cx);
+        type_chars(shell, cx, "c");
+        let typed = shell.visible_text();
+        assert!(typed.contains("host:acb"), "{typed}");
+        assert!(typed.contains("caret:host:2"), "{typed}");
+
+        shell.set_field_measure(FieldSlot::Host, 200.0, vec![0.0, 10.0, 40.0, 50.0]);
+        shell.click_field(FieldSlot::Host, 212.0, false);
+        let clicked = shell.visible_text();
+        assert!(clicked.contains("caret:host:1"), "{clicked}");
+        assert_eq!(shell.field_marks(FieldSlot::Host), Some((1, Some(1))));
+
+        shell.click_field(FieldSlot::Host, 203.0, false);
+        shell.drag_field_x(245.0);
+        assert_eq!(shell.field_marks(FieldSlot::Host), Some((3, Some(0))));
+        assert!(shell.visible_text().contains("selection:host:0-3"));
+
+        shell.set_test_clipboard("files.example");
+        shell.handle_key("ctrl-v", cx);
+        assert!(shell.visible_text().contains("host:files.example"));
+
+        shell.select_host_for_test(0, 5);
+        shell.set_transfer_active(true);
+        shell.handle_key("ctrl-c", cx);
+        assert_eq!(shell.clipboard_text(), "files");
+        assert!(!shell.visible_text().contains("Cancel requested"));
+    });
+}
+
+#[gpui::test]
+fn masked_password_click_uses_star_widths(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = mount(cx, opts(dir.path()));
+    shell.update(cx, |shell, cx| {
+        let secret = "hunter2";
+        shell.press_labeled("Connect to a server", cx);
+        shell.handle_key("tab", cx);
+        shell.handle_key("tab", cx);
+        shell.handle_key("tab", cx);
+        type_chars(shell, cx, secret);
+        let stars = "*".repeat(secret.chars().count());
+        let text = shell.visible_text();
+        let masked = text.lines().any(|line| line == format!("pass:{stars}"));
+        assert!(masked, "masked field was not stars");
+        assert!(!text.contains(secret), "dump included the secret");
+        assert!(!text.contains("password"), "dump named the secret field");
+
+        let mut bounds = vec![0.0];
+        for index in 1..=secret.chars().count() {
+            bounds.push(index as f32 * 8.0);
+        }
+        shell.set_field_measure(FieldSlot::Password, 100.0, bounds);
+        shell.click_field(FieldSlot::Password, 120.0, false);
+        let moved = shell.visible_text();
+        assert!(moved.contains("caret:pass:3"), "{moved}");
+        assert!(!moved.contains(secret), "dump included the secret");
+    });
+}
+
+#[gpui::test]
+fn labeled_prompts_block_background_keys(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = opts(dir.path());
+    options.backend =
+        crate::session::Backend::fake(sample_tree(crate::session::FakeHostKey::Ask {
+            fingerprint: "abc123".into(),
+            changed: false,
+        }));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        shell.fill_quick_connect(&secret_form(Protocol::Sftp));
+        shell.handle_key("c", cx);
+        let prompted = until(shell, "host-key:abc123");
+        assert!(prompted.contains("prompt-button:Accept"), "{prompted}");
+        assert!(prompted.contains("prompt-button:Reject"), "{prompted}");
+        shell.press_labeled("Reject", cx);
+        let rejected = until(shell, "host key rejected");
+        assert!(rejected.contains("remote:disconnected"), "{rejected}");
+        assert!(!rejected.contains("prompt-button:Reject"), "{rejected}");
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("payload.txt"), b"local-bytes").unwrap();
+    let tree = trusted_tree();
+    tree.lock()
+        .unwrap()
+        .put_bytes("/payload.txt", b"remote-bytes");
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("u", cx);
+        let text = until(shell, "overwrite:payload.txt");
+        assert!(text.contains("prompt-button:Skip"), "{text}");
+        assert!(text.contains("prompt-button:Overwrite"), "{text}");
+        assert!(text.contains("prompt-button:Rename"), "{text}");
+        assert!(text.contains("prompt-button:Abort"), "{text}");
+        shell.press_labeled("Skip", cx);
+        let skipped = shell.visible_text();
+        assert!(skipped.contains("Skipped /payload.txt"), "{skipped}");
+        assert!(!skipped.contains("overwrite:payload.txt"), "{skipped}");
+        assert_eq!(
+            tree.lock().unwrap().bytes("/payload.txt"),
+            Some(b"remote-bytes".as_slice())
+        );
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let shell = mount(cx, opts(dir.path()));
+    shell.update(cx, |shell, cx| {
+        shell.fill_quick_connect(&secret_form(Protocol::Sftp));
+        shell.handle_key("shift-b", cx);
+        let mut other = secret_form(Protocol::Sftp);
+        other.name = "Other".into();
+        other.host = "other.example".into();
+        shell.fill_quick_connect(&other);
+        shell.handle_key("shift-b", cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("tab", cx);
+        shell.handle_key("tab", cx);
+        shell.handle_key("home", cx);
+        shell.handle_key("d", cx);
+        let asked = shell.visible_text();
+        assert!(asked.contains("confirm:delete Desk"), "{asked}");
+        assert!(asked.contains("prompt-button:Delete"), "{asked}");
+        assert!(asked.contains("prompt-button:Cancel"), "{asked}");
+        assert!(asked.contains("local-index:1"), "{asked}");
+        shell.handle_key("j", cx);
+        shell.pointer_row(PointerList::Local, 0, false, false, cx);
+        let held = shell.visible_text();
+        assert!(
+            held.lines()
+                .any(|line| line.starts_with("bookmark-row:>") && line.contains("Desk")),
+            "{held}"
+        );
+        assert!(held.contains("local-index:1"), "{held}");
+        shell.press_labeled("Cancel", cx);
+        assert!(!shell.visible_text().contains("confirm:delete"));
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = opts(dir.path());
+    options.backend =
+        crate::session::Backend::fake(sample_tree(crate::session::FakeHostKey::Trusted));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.handle_key("2", cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("delete", cx);
+        let asked = shell.visible_text();
+        assert!(asked.contains("confirm:remove"), "{asked}");
+        assert!(asked.contains("prompt-button:Delete"), "{asked}");
+        assert!(asked.contains("prompt-button:Cancel"), "{asked}");
+        let cursor = remote_cursor(&asked);
+        shell.handle_key("j", cx);
+        assert_eq!(remote_cursor(&shell.visible_text()), cursor);
+        shell.press_labeled("Cancel", cx);
+        let cleared = shell.visible_text();
+        assert!(!cleared.contains("confirm:remove"), "{cleared}");
+        assert_eq!(remote_cursor(&cleared), cursor);
+    });
+}
+
+#[gpui::test]
+fn settings_hints_follow_the_page_and_reduced_motion_is_static(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = mount(cx, opts(dir.path()));
+    shell.update(cx, |shell, cx| {
+        shell.handle_key("f1", cx);
+        let themes = shell.visible_text();
+        let hint = themes
+            .lines()
+            .find(|line| line.starts_with("settings-hint:"))
+            .unwrap_or("");
+        assert!(hint.contains("e colors"), "{themes}");
+        assert!(hint.contains("t Global/Local"), "{themes}");
+
+        shell.handle_key("f3", cx);
+        let session = shell.visible_text();
+        let hint = session
+            .lines()
+            .find(|line| line.starts_with("settings-hint:"))
+            .unwrap_or("");
+        assert!(session.contains("settings-page:Session"), "{session}");
+        assert!(!hint.contains("e colors"), "{session}");
+        assert!(!hint.contains("t Global"), "{session}");
+        assert!(!session.contains("Theme color editor"), "{session}");
+        assert!(session.contains("> Editor"), "{session}");
+        shell.click_session_row(1);
+        let focused = shell.visible_text();
+        assert!(focused.contains("> Workers"), "{focused}");
+        assert!(focused.contains("  Editor"), "{focused}");
+
+        shell.handle_key("f1", cx);
+        shell.handle_key("f1", cx);
+        shell.handle_key("tab", cx);
+        let window = shell.visible_text();
+        assert!(window.contains("settings-page:Window"), "{window}");
+        assert!(window.contains("Reduced motion off"), "{window}");
+        assert!(window.contains("Vim keys on"), "{window}");
+        shell.handle_key("down", cx);
+        shell.handle_key("down", cx);
+        shell.handle_key("space", cx);
+        let toggled = shell.visible_text();
+        assert!(toggled.contains("Reduced motion on"), "{toggled}");
+        assert!(toggled.contains("Vim keys on"), "{toggled}");
+        assert!(cx.reduce_motion());
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gui.json"), "{\"reduced_motion\":true}\n").unwrap();
+    let shell = mount(cx, opts(dir.path()));
+    shell.update(cx, |shell, cx| {
+        assert!(cx.reduce_motion());
+        shell.set_transfer_active(true);
+        let text = shell.visible_text();
+        assert!(text.lines().any(|line| line == "d_d"), "{text}");
+        assert!(!text.contains('▃'), "{text}");
+    });
+}
+
+#[gpui::test]
+fn remote_home_end_page_and_ctrl_a_mark_visible_rows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tree = crate::session::FakeTree::empty();
+    for index in 0..12 {
+        tree.put_bytes(&format!("/f{index:02}.txt"), b"x");
+    }
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::fake(tree);
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.handle_key("2", cx);
+        shell.handle_key("home", cx);
+        let home = shell.visible_text();
+        assert_eq!(remote_cursor(&home), Some(0), "{home}");
+        shell.handle_key("shift-e", cx);
+        assert_eq!(remote_cursor(&shell.visible_text()), Some(0));
+        shell.handle_key("end", cx);
+        let end = shell.visible_text();
+        assert_eq!(remote_cursor(&end), Some(13), "{end}");
+        shell.handle_key("pageup", cx);
+        assert_eq!(remote_cursor(&shell.visible_text()), Some(3));
+        shell.handle_key("pagedown", cx);
+        assert_eq!(remote_cursor(&shell.visible_text()), Some(13));
+        shell.handle_key("ctrl-a", cx);
+        let marked = shell.visible_text();
+        assert!(marked.contains("remote-marks:12"), "{marked}");
+    });
+}

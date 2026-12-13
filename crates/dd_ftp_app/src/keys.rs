@@ -78,7 +78,7 @@ pub const KEYMAP: &[KeyBinding] = &[
     KeyBinding {
         keys: "Ctrl+C",
         gui: "Ctrl+C",
-        action: "Cancel in-flight transfers (ignored while the Help page, filter, prompt, or quick-connect is open)",
+        action: "Copy the focused field. Cancel in-flight transfers when no field is focused (ignored while Help or a prompt is open)",
         group: KeyGroup::Global,
     },
     KeyBinding {

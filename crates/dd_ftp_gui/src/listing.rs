@@ -88,13 +88,13 @@ pub fn list_dir(path: &Path) -> std::io::Result<Vec<LocalEntry>> {
     Ok(out)
 }
 
-pub fn visible(
+pub fn visible_indexed(
     entries: &[LocalEntry],
     pattern: &str,
     hide_dotfiles: bool,
     sort_key: SortKey,
     sort_asc: bool,
-) -> Vec<LocalEntry> {
+) -> Vec<usize> {
     let mut indexed: Vec<(usize, &LocalEntry)> = entries
         .iter()
         .enumerate()
@@ -106,10 +106,44 @@ pub fn visible(
     indexed.sort_by(|(_, a), (_, b)| {
         cmp_file_entries(&a.to_file_entry(), &b.to_file_entry(), sort_key, sort_asc)
     });
-    indexed
+    indexed.into_iter().map(|(index, _)| index).collect()
+}
+
+pub fn visible(
+    entries: &[LocalEntry],
+    pattern: &str,
+    hide_dotfiles: bool,
+    sort_key: SortKey,
+    sort_asc: bool,
+) -> Vec<LocalEntry> {
+    visible_indexed(entries, pattern, hide_dotfiles, sort_key, sort_asc)
         .into_iter()
-        .map(|(_, entry)| entry.clone())
+        .map(|index| entries[index].clone())
         .collect()
+}
+
+/// Rows to paint around `focus`. The rest of a long listing stays out of the tree.
+pub fn row_window(len: usize, focus: usize, viewport: usize) -> std::ops::Range<usize> {
+    if len == 0 || viewport == 0 {
+        return 0..0;
+    }
+    let viewport = viewport.min(len);
+    let focus = focus.min(len - 1);
+    let start = focus.saturating_sub(viewport / 2).min(len - viewport);
+    start..start + viewport
+}
+
+/// Child index for `scroll_to_item` when a spacer sits above the painted window.
+pub fn painted_child_index(len: usize, focus: usize, viewport: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let window = row_window(len, focus, viewport);
+    let mut child = focus.saturating_sub(window.start);
+    if window.start > 0 {
+        child += 1;
+    }
+    child
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,5 +372,16 @@ mod tests {
         if let Err(err) = result {
             assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         }
+    }
+
+    #[test]
+    fn row_window_keeps_ten_thousand_entries_to_the_viewport() {
+        let window = row_window(10_000, 5_000, 40);
+        assert_eq!(window.len(), 40);
+        assert!(window.contains(&5_000));
+        assert_eq!(row_window(10, 0, 40), 0..10);
+        assert_eq!(row_window(0, 0, 40), 0..0);
+        assert_eq!(painted_child_index(10, 0, 40), 0);
+        assert_eq!(painted_child_index(10_000, 5_000, 40), 21);
     }
 }

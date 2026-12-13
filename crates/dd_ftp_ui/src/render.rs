@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use dd_ftp_app::compare::EQUAL_MEANS;
 use dd_ftp_app::{
     cell_width, filter_indicator, fit_cells, format_modified, format_size, is_dot_or_dotdot,
     is_public_key_name, queue_job_text, transfer_arrow, AppState, ChoicePromptKind, FocusPane,
@@ -329,14 +330,15 @@ pub fn render(frame: &mut Frame, app: &mut AppState, map: &mut LayoutMap) {
     map.controls.extend(path_controls);
 
     let local_marked = app.marked_live_count(FocusPane::Local);
+    let compare_note = compare_title_note(app);
     let local_title = if local_marked > 0 {
         format!(
-            " [1] Local  {}  {} marked ",
+            " [1] Local  {}  {} marked{compare_note} ",
             app.sort_title_suffix(),
             local_marked
         )
     } else {
-        format!(" [1] Local  {} ", app.sort_title_suffix())
+        format!(" [1] Local  {}{compare_note} ", app.sort_title_suffix())
     };
     let local = List::new(local_items)
         .style(Style::default().bg(t.body_background).fg(t.text_primary))
@@ -1618,7 +1620,10 @@ fn file_list_item(
         Some(CompareBadge::LocalOnly) => Style::default().fg(t.warning),
         Some(CompareBadge::RemoteOnly) => Style::default().fg(t.info),
         Some(CompareBadge::Equal) => Style::default().fg(t.success),
-        Some(CompareBadge::Differ) => Style::default().fg(t.error),
+        Some(CompareBadge::Differ) | Some(CompareBadge::TypeMismatch) => {
+            Style::default().fg(t.error)
+        }
+        Some(CompareBadge::Ambiguous) => Style::default().fg(t.warning),
         None => Style::default(),
     };
 
@@ -1774,6 +1779,17 @@ fn render_scrollbar(
         .end_symbol(Some("↓"));
 
     frame.render_stateful_widget(scrollbar, area, &mut state);
+}
+
+fn compare_title_note(app: &AppState) -> String {
+    if !app.show_compare {
+        return String::new();
+    }
+    if app.differences_only {
+        format!("  {EQUAL_MEANS}  differences")
+    } else {
+        format!("  {EQUAL_MEANS}")
+    }
 }
 
 fn footer_hint(app: &AppState, width: u16) -> String {
@@ -2886,6 +2902,59 @@ mod column_tests {
         assert!(text.contains("[3] Queue"));
         assert!(text.contains("Worker:"));
         assert!(!text.contains("No jobs in queue"));
+    }
+
+    #[test]
+    fn compare_names_metadata_and_hides_an_equal_row() {
+        use chrono::{TimeZone, Utc};
+        use dd_ftp_core::{EntryKind, FileEntry};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let when = Utc.timestamp_opt(10, 0).unwrap();
+        let file = |name: &str| FileEntry {
+            name: name.into(),
+            path: format!("/{name}"),
+            kind: EntryKind::File,
+            size: 4,
+            modified: Some(when),
+            permissions: None,
+        };
+        let mut app = AppState::default();
+        app.show_compare = true;
+        app.local_entries = vec![file("same.txt"), file("only-local.txt")];
+        app.remote_entries = vec![file("same.txt")];
+        let backend = TestBackend::new(180, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut map = LayoutMap::default();
+        terminal
+            .draw(|frame| render(frame, &mut app, &mut map))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains(EQUAL_MEANS), "{text}");
+        assert!(text.contains("same.txt"), "{text}");
+        assert!(text.contains("only-local.txt"), "{text}");
+
+        app.differences_only = true;
+        terminal
+            .draw(|frame| render(frame, &mut app, &mut map))
+            .unwrap();
+        let hidden: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(hidden.contains(EQUAL_MEANS), "{hidden}");
+        assert!(!hidden.contains("same.txt"), "{hidden}");
+        assert!(hidden.contains("only-local.txt"), "{hidden}");
     }
 
     #[test]

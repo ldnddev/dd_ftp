@@ -189,6 +189,11 @@ pub(crate) struct Runtime {
     /// Move sources whose copy committed. Paired with a following remote delete.
     pub cleanup_jobs: VecDeque<TransferJob>,
     pub listed_dest_names: HashSet<String>,
+    /// Parent whose listing is reused for the rest of this upload batch.
+    pub listed_parent: Option<String>,
+    pub listed_rows: Vec<FileEntry>,
+    /// The in-flight list is a fresh recheck of a file we are about to replace.
+    pub replace_recheck: bool,
     pub scan_delete_source: bool,
     pub edit_session: Option<PendingEdit>,
     pub editor_ready: bool,
@@ -236,6 +241,9 @@ impl Runtime {
             pending_delete: VecDeque::new(),
             cleanup_jobs: VecDeque::new(),
             listed_dest_names: HashSet::new(),
+            listed_parent: None,
+            listed_rows: Vec::new(),
+            replace_recheck: false,
             scan_delete_source: false,
             edit_session: None,
             editor_ready: false,
@@ -485,6 +493,13 @@ pub(crate) fn clear_scan_state(runtime: &mut Runtime) {
     runtime.mkdir_queue.clear();
     runtime.drain_list = false;
     runtime.drain_mkdir = false;
+    clear_listed_parent(runtime);
+}
+
+fn clear_listed_parent(runtime: &mut Runtime) {
+    runtime.listed_parent = None;
+    runtime.listed_rows.clear();
+    runtime.replace_recheck = false;
 }
 
 fn bump_generation(runtime: &mut Runtime) {
@@ -2028,6 +2043,7 @@ pub(crate) fn drain_scan_next(app: &mut AppState, runtime: &mut Runtime) {
         let Some(file) = runtime.pending_scan.front().cloned() else {
             reset_overwrite_policy(runtime);
             runtime.mkdir_queue.clear();
+            clear_listed_parent(runtime);
             return;
         };
         match file.direction {
@@ -2071,12 +2087,61 @@ pub(crate) fn drain_scan_next(app: &mut AppState, runtime: &mut Runtime) {
                 }
             }
             TransferDirection::Upload => {
-                match drain_step(&file, DrainEvent::BeginUpload, runtime.overwrite_policy) {
-                    DrainStep::ListParent(parent) => {
+                let parent =
+                    match drain_step(&file, DrainEvent::BeginUpload, runtime.overwrite_policy) {
+                        DrainStep::ListParent(parent) => parent,
+                        _ => return,
+                    };
+                let cached = runtime.listed_parent.as_deref();
+                if upload_list_use(cached, &parent, false, false, runtime.replace_recheck)
+                    == UploadListUse::Request
+                {
+                    request_list(app, runtime, parent, SelectPolicy::PreserveName, true);
+                    return;
+                }
+                let dest_name = remote_basename(&file.remote_path);
+                let dest_entry = runtime
+                    .listed_rows
+                    .iter()
+                    .find(|entry| entry.name == dest_name);
+                let dest_exists = dest_entry.is_some();
+                let dest_modified = dest_entry.and_then(|entry| entry.modified);
+                if let Some(front) = runtime.pending_scan.front_mut() {
+                    front.dest_modified = dest_modified;
+                }
+                let dest_newer = dest_is_newer(file.source_modified, dest_modified);
+                let step = drain_step(
+                    &file,
+                    DrainEvent::UploadList {
+                        dest_exists,
+                        dest_newer,
+                    },
+                    runtime.overwrite_policy,
+                );
+                let replacing = matches!(step, DrainStep::Enqueue);
+                match upload_list_use(
+                    runtime.listed_parent.as_deref(),
+                    &parent,
+                    dest_exists,
+                    replacing,
+                    runtime.replace_recheck,
+                ) {
+                    UploadListUse::Recheck => {
+                        runtime.replace_recheck = true;
+                        runtime.listed_parent = None;
+                        runtime.listed_rows.clear();
                         request_list(app, runtime, parent, SelectPolicy::PreserveName, true);
                         return;
                     }
-                    _ => return,
+                    UploadListUse::Request => {
+                        request_list(app, runtime, parent, SelectPolicy::PreserveName, true);
+                        return;
+                    }
+                    UploadListUse::Reuse => {
+                        if !apply_drain_conflict(app, runtime, file, dest_exists, dest_newer) {
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -2097,7 +2162,11 @@ pub(crate) fn handle_drain_list_result(
     let dest_name = remote_basename(&file.remote_path);
     match result {
         Ok(entries) => {
+            let parent = parent_remote_path(&file.remote_path);
+            runtime.listed_parent = Some(parent);
+            runtime.listed_rows = entries.clone();
             runtime.listed_dest_names = entries.iter().map(|e| e.name.clone()).collect();
+            runtime.replace_recheck = false;
             let dest_entry = entries.iter().find(|e| e.name == dest_name);
             let dest_exists = dest_entry.is_some();
             let dest_modified = dest_entry.and_then(|e| e.modified);
@@ -2105,7 +2174,9 @@ pub(crate) fn handle_drain_list_result(
                 front.dest_modified = dest_modified;
             }
             let dest_newer = dest_is_newer(file.source_modified, dest_modified);
-            apply_drain_conflict(app, runtime, file, dest_exists, dest_newer);
+            if apply_drain_conflict(app, runtime, file, dest_exists, dest_newer) {
+                drain_scan_next(app, runtime);
+            }
         }
         Err(err) => {
             let parent = parent_remote_path(&file.remote_path);
@@ -2125,7 +2196,11 @@ pub(crate) fn handle_drain_list_result(
                         runtime.mkdir_queue = chain.into();
                         drain_mkdir_next(app, runtime);
                     }
-                    Ok(_) => apply_drain_conflict(app, runtime, file, false, false),
+                    Ok(_) => {
+                        if apply_drain_conflict(app, runtime, file, false, false) {
+                            drain_scan_next(app, runtime);
+                        }
+                    }
                     Err(_) => {
                         reduce(app, Action::ShowError("path escapes directory".to_string()));
                         runtime.pending_scan.pop_front();
@@ -2147,7 +2222,7 @@ fn apply_drain_conflict(
     file: PendingFile,
     dest_exists: bool,
     dest_newer: bool,
-) {
+) -> bool {
     match drain_step(
         &file,
         DrainEvent::UploadList {
@@ -2159,22 +2234,50 @@ fn apply_drain_conflict(
         DrainStep::Enqueue => {
             runtime.pending_scan.pop_front();
             enqueue_resolved(app, file);
-            drain_scan_next(app, runtime);
+            true
         }
         DrainStep::Skip => {
             runtime.pending_scan.pop_front();
-            drain_scan_next(app, runtime);
+            true
         }
-        DrainStep::Prompt => show_overwrite_prompt(app, runtime),
+        DrainStep::Prompt => {
+            show_overwrite_prompt(app, runtime);
+            false
+        }
         DrainStep::RenameAuto => {
             if let Some(mut file) = runtime.pending_scan.pop_front() {
                 apply_auto_rename(app, runtime, &mut file);
                 enqueue_resolved(app, file);
             }
-            drain_scan_next(app, runtime);
+            true
         }
-        _ => {}
+        _ => false,
     }
+}
+
+/// One parent listing covers every file in that directory. A later replacement
+/// asks for a fresh listing. The first listing of a parent is already fresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadListUse {
+    Request,
+    Recheck,
+    Reuse,
+}
+
+pub(crate) fn upload_list_use(
+    cached_parent: Option<&str>,
+    parent: &str,
+    exists: bool,
+    replacing: bool,
+    recheck_inflight: bool,
+) -> UploadListUse {
+    if !cached_parent.is_some_and(|cached| cached == parent) {
+        return UploadListUse::Request;
+    }
+    if exists && replacing && !recheck_inflight {
+        return UploadListUse::Recheck;
+    }
+    UploadListUse::Reuse
 }
 
 pub(crate) fn is_already_exists_error(err: &anyhow::Error) -> bool {
@@ -2211,6 +2314,7 @@ pub(crate) fn handle_drain_mkdir_result(
     }
     match drain_mkdir_outcome(result) {
         Ok(()) => {
+            clear_listed_parent(runtime);
             runtime.mkdir_queue.pop_front();
             if runtime.mkdir_queue.is_empty() {
                 if let Some(file) = runtime.pending_scan.front().cloned() {
@@ -2944,9 +3048,50 @@ mod scan_tests {
         runtime
             .pending_scan
             .push_back(pending_upload("/tmp/a", "/pub/a"));
+        runtime.listed_parent = Some("/pub".to_string());
+        runtime.listed_rows.push(FileEntry {
+            name: "a".to_string(),
+            path: "/pub/a".to_string(),
+            kind: dd_ftp_core::EntryKind::File,
+            size: 1,
+            modified: None,
+            permissions: None,
+        });
+        runtime.replace_recheck = true;
         clear_scan_state(&mut runtime);
         assert!(runtime.pending_scan.is_empty());
         assert_eq!(runtime.overwrite_policy, OverwritePolicy::SkipAll);
+        assert!(runtime.listed_parent.is_none());
+        assert!(runtime.listed_rows.is_empty());
+        assert!(!runtime.replace_recheck);
+    }
+
+    #[test]
+    fn upload_list_reuses_one_parent_and_rechecks_a_later_replacement() {
+        assert_eq!(
+            upload_list_use(None, "/pub", false, false, false),
+            UploadListUse::Request
+        );
+        assert_eq!(
+            upload_list_use(Some("/other"), "/pub", true, true, false),
+            UploadListUse::Request
+        );
+        assert_eq!(
+            upload_list_use(Some("/pub"), "/pub", false, true, false),
+            UploadListUse::Reuse
+        );
+        assert_eq!(
+            upload_list_use(Some("/pub"), "/pub", true, false, false),
+            UploadListUse::Reuse
+        );
+        assert_eq!(
+            upload_list_use(Some("/pub"), "/pub", true, true, false),
+            UploadListUse::Recheck
+        );
+        assert_eq!(
+            upload_list_use(Some("/pub"), "/pub", true, true, true),
+            UploadListUse::Reuse
+        );
     }
 
     #[test]

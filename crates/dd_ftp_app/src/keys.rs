@@ -84,7 +84,7 @@ pub const KEYMAP: &[KeyBinding] = &[
     KeyBinding {
         keys: "C",
         gui: "Shift+C",
-        action: "Toggle directory compare",
+        action: "Toggle directory compare. [=] matches size and timestamp, not contents. V shows differences only",
         group: KeyGroup::Global,
     },
     KeyBinding {
@@ -294,7 +294,7 @@ pub const KEYMAP: &[KeyBinding] = &[
     KeyBinding {
         keys: "C",
         gui: "Shift+C",
-        action: "Toggle directory compare",
+        action: "Toggle directory compare. [=] matches size and timestamp, not contents. V shows differences only",
         group: KeyGroup::Filter,
     },
     KeyBinding {

@@ -846,6 +846,27 @@ pub fn reduce(state: &mut AppState, action: Action) {
         }
         Action::ToggleCompare => {
             state.show_compare = !state.show_compare;
+            if !state.show_compare {
+                state.differences_only = false;
+            }
+        }
+        Action::ToggleDifferences => {
+            state.differences_only = !state.differences_only;
+            if state.differences_only {
+                state.show_compare = true;
+            }
+            let local_len = state.visible_local().len();
+            if local_len == 0 {
+                state.selected_local = 0;
+            } else if state.selected_local >= local_len {
+                state.selected_local = local_len - 1;
+            }
+            let remote_len = state.visible_remote().len();
+            if remote_len == 0 {
+                state.selected_remote = 0;
+            } else if state.selected_remote >= remote_len {
+                state.selected_remote = remote_len - 1;
+            }
         }
         Action::ShowCreatePrompt => {
             state.show_prompt = true;
@@ -1387,10 +1408,48 @@ mod overlay_tests {
     fn toggle_compare_closes_compare() {
         let mut s = AppState {
             show_compare: true,
+            differences_only: true,
             ..Default::default()
         };
         reduce(&mut s, Action::ToggleCompare);
         assert!(!s.show_compare);
+        assert!(!s.differences_only);
+    }
+
+    #[test]
+    fn differences_only_hides_metadata_matches_and_turns_compare_on() {
+        use chrono::{TimeZone, Utc};
+        use dd_ftp_core::{EntryKind, FileEntry};
+
+        let when = Utc.timestamp_opt(10, 0).unwrap();
+        let file = |name: &str| FileEntry {
+            name: name.to_string(),
+            path: format!("/{name}"),
+            kind: EntryKind::File,
+            size: 4,
+            modified: Some(when),
+            permissions: None,
+        };
+        let mut state = AppState {
+            local_entries: vec![file("same.txt"), file("only.txt")],
+            remote_entries: vec![file("same.txt")],
+            selected_local: 1,
+            ..Default::default()
+        };
+        reduce(&mut state, Action::ToggleDifferences);
+        assert!(state.show_compare);
+        assert!(state.differences_only);
+        let names: Vec<_> = state
+            .visible_local()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["only.txt"]);
+        assert_eq!(state.selected_local, 0);
+        reduce(&mut state, Action::ToggleDifferences);
+        assert!(state.show_compare);
+        assert!(!state.differences_only);
+        assert_eq!(state.visible_local().len(), 2);
     }
 
     #[test]

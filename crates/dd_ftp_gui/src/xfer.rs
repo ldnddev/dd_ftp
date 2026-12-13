@@ -1,6 +1,7 @@
 //! Transfer workers for the window. The fake backend copies bytes in process.
 //! A live backend uses its own SFTP or FTP sessions and reuses them.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -145,16 +146,63 @@ pub fn dest_is_newer(source: Option<DateTime<Utc>>, dest: Option<DateTime<Utc>>)
     }
 }
 
+/// One directory listing reused for every file in that directory during a batch.
+#[derive(Clone, Debug)]
+pub struct DirSnapshot {
+    pub key: String,
+    pub names: Vec<String>,
+    pub modified: HashMap<String, Option<DateTime<Utc>>>,
+}
+
+pub fn dest_from_snapshot(snapshot: &DirSnapshot, name: &str) -> DestStat {
+    DestStat {
+        exists: snapshot.modified.contains_key(name),
+        modified: snapshot.modified.get(name).copied().flatten(),
+        names: snapshot.names.clone(),
+    }
+}
+
 /// Local recursive walk. A directory symlink is skipped. A file symlink is
 /// followed only when the target stays inside this folder.
+#[allow(dead_code)]
 pub fn walk_local_files(root: &Path, remote_root: &str) -> Result<Vec<PendingFile>> {
+    let cancel = AtomicBool::new(false);
+    let hold = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    walk_local_files_until(root, remote_root, &cancel, &hold, &stop)
+}
+
+/// `hold` pauses the walk so the UI thread can still take keys. `cancel` or
+/// `stop` ends it without reading the rest of the tree.
+pub fn walk_local_files_until(
+    root: &Path,
+    remote_root: &str,
+    cancel: &AtomicBool,
+    hold: &AtomicBool,
+    stop: &AtomicBool,
+) -> Result<Vec<PendingFile>> {
+    while hold.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut stack = vec![(root.to_path_buf(), remote_root.to_string())];
     while let Some((local_dir, remote_dir)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+            return Ok(out);
+        }
         let read = std::fs::read_dir(&local_dir)
             .with_context(|| format!("read_dir {}", local_dir.display()))?;
         for entry in read.flatten() {
+            if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                return Ok(out);
+            }
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if name_str == "." || name_str == ".." {
@@ -198,20 +246,6 @@ pub struct DestStat {
     pub exists: bool,
     pub modified: Option<DateTime<Utc>>,
     pub names: Vec<String>,
-}
-
-pub fn stat_fake_upload(tree: &FakeTree, remote_path: &str) -> DestStat {
-    let parent = session::parent_remote(remote_path);
-    let name = base_name(remote_path).to_string();
-    let names = tree.dir_names(&parent);
-    let modified = tree
-        .dir_entry(&parent, &name)
-        .and_then(|entry| entry.modified);
-    DestStat {
-        exists: tree.dir_entry(&parent, &name).is_some(),
-        modified,
-        names,
-    }
 }
 
 pub enum XferEvent {
@@ -878,6 +912,56 @@ mod tests {
             resolve_conflict(true, true, OverwritePolicy::RenameNewer),
             DrainStep::RenameAuto
         );
+    }
+
+    #[test]
+    fn snapshot_keeps_directory_names_and_a_replacement_can_use_a_fresh_mtime() {
+        let old = DateTime::<Utc>::from_timestamp(10, 0);
+        let fresh = DateTime::<Utc>::from_timestamp(90, 0);
+        let mut modified = HashMap::new();
+        modified.insert("a.txt".to_string(), old);
+        let snapshot = DirSnapshot {
+            key: "remote:/".to_string(),
+            names: vec!["a.txt".to_string(), "b.txt".to_string()],
+            modified,
+        };
+        let cached = dest_from_snapshot(&snapshot, "a.txt");
+        assert!(cached.exists);
+        assert_eq!(cached.modified, old);
+        assert_eq!(cached.names, snapshot.names);
+        let replaced = DestStat {
+            exists: true,
+            modified: fresh,
+            names: snapshot.names.clone(),
+        };
+        assert_eq!(replaced.modified, fresh);
+        assert_eq!(replaced.names.len(), 2);
+        assert!(!dest_from_snapshot(&snapshot, "missing.txt").exists);
+    }
+
+    #[test]
+    fn cancel_stops_a_ten_thousand_file_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("batch");
+        std::fs::create_dir(&root).unwrap();
+        for index in 0..10_000 {
+            std::fs::write(root.join(format!("f{index:05}.txt")), b"x").unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel_walk = Arc::clone(&cancel);
+        let hold_walk = Arc::clone(&hold);
+        let stop_walk = Arc::clone(&stop);
+        let started = Instant::now();
+        let handle = thread::spawn(move || {
+            walk_local_files_until(&root, "/pub", &cancel_walk, &hold_walk, &stop_walk)
+        });
+        thread::sleep(Duration::from_millis(30));
+        cancel.store(true, Ordering::Relaxed);
+        let files = handle.join().unwrap().unwrap();
+        assert!(files.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(8));
     }
 
     #[test]

@@ -1112,7 +1112,7 @@ fn ctrl_c_cancels_the_active_transfer_and_one_worker_stays_capped(cx: &mut TestA
         shell.handle_key("down", cx);
         shell.handle_key("down", cx);
         shell.handle_key("u", cx);
-        let text = shell.visible_text();
+        let text = until(shell, "queue:pending=1 active=1");
         assert!(text.contains("queue:pending=1 active=1"), "{text}");
         assert!(text.contains("workers=1"), "{text}");
         shell.handle_key("ctrl-c", cx);
@@ -3087,4 +3087,165 @@ fn remote_home_end_page_and_ctrl_a_mark_visible_rows(cx: &mut TestAppContext) {
         let marked = shell.visible_text();
         assert!(marked.contains("remote-marks:12"), "{marked}");
     });
+}
+
+#[gpui::test]
+fn painted_rows_stay_inside_the_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..80 {
+        std::fs::write(dir.path().join(format!("p{index:02}.txt")), b"x").unwrap();
+    }
+    let shell = mount(cx, opts(dir.path()));
+    shell.update(cx, |shell, _cx| {
+        assert_eq!(shell.local_paint_len(), 48);
+    });
+}
+
+#[gpui::test]
+fn one_listing_covers_a_batch_and_a_replacement_is_restatted(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.path().join(name), b"new").unwrap();
+    }
+    let tree = trusted_tree();
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.handle_key("ctrl-a", cx);
+        shell.handle_key("u", cx);
+        assert_eq!(shell.batch_list_calls(), 1);
+        assert_eq!(shell.batch_entry_calls(), 0);
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"local-a").unwrap();
+    std::fs::write(dir.path().join("b.txt"), b"local-b").unwrap();
+    let tree = trusted_tree();
+    tree.lock().unwrap().put_bytes("/a.txt", b"remote-a");
+    tree.lock().unwrap().put_bytes("/b.txt", b"remote-b");
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.set_overwrite_for_test(dd_ftp_app::OverwritePolicy::OverwriteAll);
+        shell.handle_key("ctrl-a", cx);
+        shell.handle_key("u", cx);
+        assert_eq!(shell.batch_list_calls(), 1, "{}", shell.visible_text());
+        assert_eq!(shell.batch_entry_calls(), 2, "{}", shell.visible_text());
+    });
+}
+
+#[gpui::test]
+fn a_held_folder_scan_still_moves_and_cancels(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let batch = dir.path().join("batch");
+    std::fs::create_dir_all(&batch).unwrap();
+    for index in 0..10_000 {
+        std::fs::write(batch.join(format!("f{index:05}.txt")), b"x").unwrap();
+    }
+    std::fs::write(dir.path().join("after.txt"), b"z").unwrap();
+    let tree = trusted_tree();
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.hold_local_walk(true);
+        shell.handle_key("down", cx);
+        shell.handle_key("down", cx);
+        assert!(
+            shell.visible_text().contains("local-index:2"),
+            "{}",
+            shell.visible_text()
+        );
+        shell.handle_key("u", cx);
+        assert!(shell.local_walk_is_pending());
+        shell.handle_key("down", cx);
+        assert!(
+            shell.visible_text().contains("local-index:3"),
+            "{}",
+            shell.visible_text()
+        );
+        assert!(shell.local_walk_is_pending());
+        shell.handle_key("ctrl-c", cx);
+        assert!(!shell.local_walk_is_pending());
+        assert_eq!(shell.pending_scan_len(), 0);
+        shell.hold_local_walk(false);
+        for _ in 0..10 {
+            shell.poll_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(shell.pending_scan_len(), 0);
+        assert!(
+            !shell.visible_text().contains("queue-row:"),
+            "{}",
+            shell.visible_text()
+        );
+    });
+}
+
+#[gpui::test]
+fn differences_hide_metadata_matches_and_case_or_kind_are_not_equal(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let same = dir.path().join("same.txt");
+    std::fs::write(&same, b"same-bytes").unwrap();
+    std::fs::write(dir.path().join("only-local.txt"), b"local").unwrap();
+    std::fs::write(dir.path().join("Report"), b"case").unwrap();
+    std::fs::write(dir.path().join("box"), b"").unwrap();
+    let modified = chrono::DateTime::<chrono::Utc>::from(
+        std::fs::metadata(&same).unwrap().modified().unwrap(),
+    );
+    let tree = trusted_tree();
+    {
+        let mut remote = tree.lock().unwrap();
+        remote.put_bytes("/same.txt", b"same-bytes");
+        remote.touch_modified("/same.txt", modified);
+        remote.put_bytes("/report", b"case");
+        remote.touch_modified("/report", modified);
+        remote.make_dir("/box").unwrap();
+        remote.touch_modified("/box", modified);
+    }
+    filetime_match(&dir.path().join("Report"), modified);
+    filetime_match(&dir.path().join("box"), modified);
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        shell.handle_key("shift-c", cx);
+        let text = shell.visible_text();
+        assert!(text.contains("compare:on"), "{text}");
+        assert!(text.contains("compare-diff:off"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "compare-note:{}",
+                dd_ftp_app::compare::EQUAL_MEANS
+            )),
+            "{text}"
+        );
+        assert!(text.contains("compare-local:same.txt=[=]"), "{text}");
+        assert!(text.contains("compare-local:Report=[?]"), "{text}");
+        assert!(text.contains("compare-local:box=[T]"), "{text}");
+        shell.handle_key("shift-v", cx);
+        let hidden = shell.visible_text();
+        assert!(hidden.contains("compare-diff:on"), "{hidden}");
+        assert!(hidden.contains("compare:on"), "{hidden}");
+        assert!(!hidden.contains("compare-local:same.txt=[=]"), "{hidden}");
+        assert!(hidden.contains("only-local.txt"), "{hidden}");
+        assert!(hidden.contains("compare-local:Report=[?]"), "{hidden}");
+        assert!(hidden.contains("compare-local:box=[T]"), "{hidden}");
+        shell.handle_key("escape", cx);
+        let closed = shell.visible_text();
+        assert!(closed.contains("compare:off"), "{closed}");
+        assert!(closed.contains("compare-diff:off"), "{closed}");
+        assert!(!closed.contains("compare-note:"), "{closed}");
+    });
+}
+
+fn filetime_match(path: &Path, modified: chrono::DateTime<chrono::Utc>) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(modified.into()).unwrap();
 }

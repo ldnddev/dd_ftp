@@ -115,6 +115,7 @@ pub enum Action {
     CloseFilterKeep,
     MarkAllVisible,
     ToggleCompare,
+    ToggleDifferences,
     CreateFile(String),
     CreateFolder(String),
     RenameItem(String, String),

@@ -8,7 +8,14 @@ pub enum CompareBadge {
     RemoteOnly,
     Equal,
     Differ,
+    /// More than one name folds to the same letters, or the two sides differ only by case.
+    Ambiguous,
+    /// A file and a directory (or other kinds) share a name. Not a content match.
+    TypeMismatch,
 }
+
+/// `[=]` is size and timestamp only. Equal size with different bytes stays `[=]`.
+pub const EQUAL_MEANS: &str = "[=] matches size and timestamp, not contents";
 
 impl CompareBadge {
     pub fn label(self) -> &'static str {
@@ -17,50 +24,101 @@ impl CompareBadge {
             CompareBadge::RemoteOnly => "[R]",
             CompareBadge::Equal => "[=]",
             CompareBadge::Differ => "[≠]",
+            CompareBadge::Ambiguous => "[?]",
+            CompareBadge::TypeMismatch => "[T]",
         }
     }
 }
 
-/// Lowercased name → entry, skipping `.` / `..`. Later duplicates win.
-pub fn index_by_name(entries: &[FileEntry]) -> HashMap<String, &FileEntry> {
-    let mut map = HashMap::with_capacity(entries.len());
-    for e in entries {
-        if e.name != "." && e.name != ".." {
-            map.insert(e.name.to_ascii_lowercase(), e);
+/// Differences-only hides metadata matches. Every other row stays, including rows with no badge.
+pub fn row_visible(badge: Option<CompareBadge>, differences_only: bool) -> bool {
+    if !differences_only {
+        return true;
+    }
+    !matches!(badge, Some(CompareBadge::Equal))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum NameHit<'a> {
+    Missing,
+    One(&'a FileEntry),
+    Ambiguous,
+}
+
+/// Case-folded groups, skipping `.` / `..`. Two names that fold together stay a group.
+pub struct NameIndex<'a> {
+    groups: HashMap<String, Vec<&'a FileEntry>>,
+}
+
+impl<'a> NameIndex<'a> {
+    pub fn get(&self, name: &str) -> NameHit<'a> {
+        if name == "." || name == ".." {
+            return NameHit::Missing;
+        }
+        match self
+            .groups
+            .get(&name.to_ascii_lowercase())
+            .map(Vec::as_slice)
+        {
+            None | Some([]) => NameHit::Missing,
+            Some([one]) => NameHit::One(one),
+            Some(_) => NameHit::Ambiguous,
         }
     }
-    map
+}
+
+pub fn index_by_name(entries: &[FileEntry]) -> NameIndex<'_> {
+    let mut groups: HashMap<String, Vec<&FileEntry>> = HashMap::new();
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        groups
+            .entry(entry.name.to_ascii_lowercase())
+            .or_default()
+            .push(entry);
+    }
+    NameIndex { groups }
 }
 
 pub fn classify_compare_indexed(
     name: &str,
-    local: &HashMap<String, &FileEntry>,
-    remote: &HashMap<String, &FileEntry>,
+    local: &NameIndex<'_>,
+    remote: &NameIndex<'_>,
 ) -> Option<CompareBadge> {
     if name == "." || name == ".." {
         return None;
     }
-    let key = name.to_ascii_lowercase();
-    match (local.get(&key), remote.get(&key)) {
-        (Some(a), Some(b)) => Some(if same_meta(a, b) {
-            CompareBadge::Equal
-        } else {
-            CompareBadge::Differ
-        }),
-        (Some(_), None) => Some(CompareBadge::LocalOnly),
-        (None, Some(_)) => Some(CompareBadge::RemoteOnly),
-        (None, None) => None,
+    match (local.get(name), remote.get(name)) {
+        (NameHit::Ambiguous, _) | (_, NameHit::Ambiguous) => Some(CompareBadge::Ambiguous),
+        (NameHit::One(left), NameHit::One(right)) => Some(classify_pair(left, right)),
+        (NameHit::One(_), NameHit::Missing) => Some(CompareBadge::LocalOnly),
+        (NameHit::Missing, NameHit::One(_)) => Some(CompareBadge::RemoteOnly),
+        (NameHit::Missing, NameHit::Missing) => None,
     }
 }
 
-fn same_meta(a: &FileEntry, b: &FileEntry) -> bool {
-    if a.size != b.size {
+fn classify_pair(left: &FileEntry, right: &FileEntry) -> CompareBadge {
+    if left.name != right.name {
+        return CompareBadge::Ambiguous;
+    }
+    if left.kind != right.kind {
+        return CompareBadge::TypeMismatch;
+    }
+    if same_meta(left, right) {
+        CompareBadge::Equal
+    } else {
+        CompareBadge::Differ
+    }
+}
+
+fn same_meta(left: &FileEntry, right: &FileEntry) -> bool {
+    if left.size != right.size {
         return false;
     }
-    match (a.modified, b.modified) {
-        (None, None) => true,
-        // SFTP mtimes are whole seconds; local listings keep subseconds.
-        (Some(x), Some(y)) => x.timestamp() == y.timestamp(),
+    match (left.modified, right.modified) {
+        // A missing timestamp is not a match, even when both sides omit it.
+        (Some(left_time), Some(right_time)) => left_time.timestamp() == right_time.timestamp(),
         _ => false,
     }
 }
@@ -89,15 +147,33 @@ mod tests {
             path: name.to_string(),
             kind: EntryKind::File,
             size,
-            modified: mtime.map(|s| Utc.timestamp_opt(s, 0).unwrap()),
+            modified: mtime.map(|seconds| Utc.timestamp_opt(seconds, 0).unwrap()),
             permissions: None,
         }
+    }
+
+    fn kind(mut entry: FileEntry, kind: EntryKind) -> FileEntry {
+        entry.kind = kind;
+        entry
     }
 
     #[test]
     fn same_name_size_mtime_is_equal() {
         let local = vec![fe("a.txt", 10, Some(100))];
         let remote = vec![fe("a.txt", 10, Some(100))];
+        assert_eq!(
+            classify_compare("a.txt", &local, &remote),
+            Some(CompareBadge::Equal)
+        );
+        assert!(EQUAL_MEANS.contains("size"));
+        assert!(EQUAL_MEANS.contains("timestamp"));
+        assert!(EQUAL_MEANS.contains("not contents"));
+    }
+
+    #[test]
+    fn equal_size_and_time_stays_equal_when_bytes_differ() {
+        let local = vec![fe("a.txt", 4, Some(100))];
+        let remote = vec![fe("a.txt", 4, Some(100))];
         assert_eq!(
             classify_compare("a.txt", &local, &remote),
             Some(CompareBadge::Equal)
@@ -122,12 +198,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_mtime_both_equal_size_is_equal() {
+    fn missing_mtime_both_equal_size_is_not_equal() {
         let local = vec![fe("a.txt", 10, None)];
         let remote = vec![fe("a.txt", 10, None)];
         assert_eq!(
             classify_compare("a.txt", &local, &remote),
-            Some(CompareBadge::Equal)
+            Some(CompareBadge::Differ)
         );
     }
 
@@ -161,12 +237,38 @@ mod tests {
         let remote = vec![fe("foo.txt", 4, Some(1))];
         assert_eq!(
             classify_compare("Foo.TXT", &local, &remote),
-            Some(CompareBadge::Equal)
+            Some(CompareBadge::Ambiguous)
         );
         assert_eq!(
             classify_compare("foo.txt", &local, &remote),
-            Some(CompareBadge::Equal)
+            Some(CompareBadge::Ambiguous)
         );
+        let report = vec![fe("Report", 4, Some(1)), fe("report", 4, Some(1))];
+        assert_eq!(
+            classify_compare("Report", &report, &[]),
+            Some(CompareBadge::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn file_and_directory_with_the_same_name_are_not_equal() {
+        let local = vec![fe("box", 4, Some(10))];
+        let remote = vec![kind(fe("box", 4, Some(10)), EntryKind::Directory)];
+        assert_eq!(
+            classify_compare("box", &local, &remote),
+            Some(CompareBadge::TypeMismatch)
+        );
+    }
+
+    #[test]
+    fn differences_only_hides_metadata_matches() {
+        assert!(!row_visible(Some(CompareBadge::Equal), true));
+        assert!(row_visible(Some(CompareBadge::Differ), true));
+        assert!(row_visible(Some(CompareBadge::Ambiguous), true));
+        assert!(row_visible(Some(CompareBadge::TypeMismatch), true));
+        assert!(row_visible(Some(CompareBadge::LocalOnly), true));
+        assert!(row_visible(None, true));
+        assert!(row_visible(Some(CompareBadge::Equal), false));
     }
 
     #[test]
@@ -189,16 +291,20 @@ mod tests {
             fe("A.TXT", 10, Some(100)),
             fe("only-r", 1, None),
         ];
-        let lmap = index_by_name(&local);
-        let rmap = index_by_name(&remote);
-        assert!(!lmap.contains_key("."));
-        assert!(!rmap.contains_key(".."));
+        let local_index = index_by_name(&local);
+        let remote_index = index_by_name(&remote);
+        assert!(matches!(local_index.get("."), NameHit::Missing));
+        assert!(matches!(remote_index.get(".."), NameHit::Missing));
         assert_eq!(
-            classify_compare_indexed("a.txt", &lmap, &rmap),
+            classify_compare_indexed("a.txt", &local_index, &remote_index),
             classify_compare("a.txt", &local, &remote)
         );
         assert_eq!(
-            classify_compare_indexed("OnlyL", &lmap, &rmap),
+            classify_compare_indexed("a.txt", &local_index, &remote_index),
+            Some(CompareBadge::Ambiguous)
+        );
+        assert_eq!(
+            classify_compare_indexed("OnlyL", &local_index, &remote_index),
             Some(CompareBadge::LocalOnly)
         );
     }

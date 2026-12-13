@@ -467,6 +467,8 @@ pub struct AppState {
     pub show_bookmarks: bool,
     pub show_filter: bool,
     pub show_compare: bool,
+    /// When compare is on, hide rows whose badge is `[=]`.
+    pub differences_only: bool,
     pub show_prompt: bool,
     pub prompt_kind: Option<PromptKind>,
     pub prompt_value: TextField,
@@ -681,25 +683,43 @@ impl AppState {
     }
 
     pub fn visible_local(&self) -> Vec<&FileEntry> {
-        Self::cached_visible(
+        let rows = Self::cached_visible(
             &self.visible_local_cache,
             &self.local_entries,
             &self.filter_pattern,
             self.hide_dotfiles,
             self.sort_key,
             self.sort_asc,
-        )
+        );
+        self.without_equal_rows(rows)
     }
 
     pub fn visible_remote(&self) -> Vec<&FileEntry> {
-        Self::cached_visible(
+        let rows = Self::cached_visible(
             &self.visible_remote_cache,
             &self.remote_entries,
             &self.filter_pattern,
             self.hide_dotfiles,
             self.sort_key,
             self.sort_asc,
-        )
+        );
+        self.without_equal_rows(rows)
+    }
+
+    fn without_equal_rows<'a>(&'a self, rows: Vec<&'a FileEntry>) -> Vec<&'a FileEntry> {
+        if !self.show_compare || !self.differences_only {
+            return rows;
+        }
+        let local = crate::compare::index_by_name(&self.local_entries);
+        let remote = crate::compare::index_by_name(&self.remote_entries);
+        rows.into_iter()
+            .filter(|entry| {
+                crate::compare::row_visible(
+                    crate::compare::classify_compare_indexed(&entry.name, &local, &remote),
+                    true,
+                )
+            })
+            .collect()
     }
 
     /// Picker always shows dotfiles and sorts by name (dirs first).
@@ -871,6 +891,7 @@ impl Default for AppState {
             show_bookmarks: false,
             show_filter: false,
             show_compare: false,
+            differences_only: false,
             show_prompt: false,
             prompt_kind: None,
             prompt_value: TextField::default(),

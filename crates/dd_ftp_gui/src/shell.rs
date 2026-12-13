@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
-use dd_ftp_app::compare::{classify_compare_indexed, index_by_name};
+use dd_ftp_app::compare::{
+    CompareBadge, EQUAL_MEANS, classify_compare_indexed, index_by_name, row_visible,
+};
 use dd_ftp_app::{
     ActionPlan, AppState, OverwritePolicy, PendingFile, SettingsField, SortKey, TextField,
     WORKER_MAX_CONCURRENCY_LIMIT, WalkRoot, action_plan, action_sentence, child_between,
@@ -40,6 +42,7 @@ use ldnddev_theme::{
     PickerOutcome, PickerRow, Rgb, ThemeEditor, ThemePicker, ThemeSaveTarget,
 };
 
+use crate::batch::{LocalEvent, LocalPump};
 use crate::listing::{self, LocalEntry, SegmentAction};
 use crate::prefs::{self, GuiSettings};
 use crate::shortcuts;
@@ -52,6 +55,8 @@ const BUSY_FRAME_MS: u128 = 150;
 const CHROME_PX: f32 = 28.0;
 const LOCAL_PAGE: usize = 10;
 const SCROLL_STEP: usize = 3;
+/// Painted rows around the selection. A long listing keeps the rest as spacers.
+const LIST_WINDOW: usize = 48;
 const FIELD_FONT: f32 = 13.0;
 const BOOKMARK_COLUMN: f32 = 360.0;
 
@@ -107,6 +112,13 @@ struct FormHits {
 enum Reselect {
     Reset,
     KeepName,
+}
+
+struct LocalListJob {
+    path: PathBuf,
+    select: Reselect,
+    previous: Option<String>,
+    commit: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +343,19 @@ pub struct Shell {
     local_index: usize,
     local_scroll: ScrollHandle,
     show_compare: bool,
+    differences_only: bool,
+    local_pump: LocalPump,
+    local_list_gen: u64,
+    local_list_pending: bool,
+    local_list_job: Option<LocalListJob>,
+    local_walk_gen: u64,
+    local_walk_pending: bool,
+    walk_cancel: Arc<AtomicBool>,
+    dir_snapshot: Option<xfer::DirSnapshot>,
+    list_is_fresh: bool,
+    local_wake_armed: bool,
+    batch_list_calls: u64,
+    batch_entry_calls: u64,
     filter_pattern: String,
     filter_open: bool,
     sort_key: SortKey,
@@ -472,6 +497,19 @@ impl Shell {
             local_index: 0,
             local_scroll: ScrollHandle::new(),
             show_compare: false,
+            differences_only: false,
+            local_pump: LocalPump::spawn(),
+            local_list_gen: 0,
+            local_list_pending: false,
+            local_list_job: None,
+            local_walk_gen: 0,
+            local_walk_pending: false,
+            walk_cancel: Arc::new(AtomicBool::new(false)),
+            dir_snapshot: None,
+            list_is_fresh: false,
+            local_wake_armed: false,
+            batch_list_calls: 0,
+            batch_entry_calls: 0,
             filter_pattern: String::new(),
             filter_open: false,
             sort_key: SortKey::Name,
@@ -722,6 +760,37 @@ impl Shell {
     }
 
     #[cfg(test)]
+    pub fn hold_local_walk(&self, hold: bool) {
+        self.local_pump.hold_walk(hold);
+    }
+
+    #[cfg(test)]
+    pub fn local_walk_is_pending(&self) -> bool {
+        self.local_walk_pending
+    }
+
+    #[cfg(test)]
+    pub fn local_paint_len(&self) -> usize {
+        listing::row_window(self.visible_entries().len(), self.local_index, LIST_WINDOW).len()
+    }
+
+    #[cfg(test)]
+    pub fn set_overwrite_for_test(&mut self, policy: OverwritePolicy) {
+        self.session_overwrite = policy;
+        self.batch_policy = policy;
+    }
+
+    #[cfg(test)]
+    pub fn batch_list_calls(&self) -> u64 {
+        self.batch_list_calls
+    }
+
+    #[cfg(test)]
+    pub fn batch_entry_calls(&self) -> u64 {
+        self.batch_entry_calls
+    }
+
+    #[cfg(test)]
     pub fn fail_retained_for_test(&mut self, local: &str, remote: &str) {
         let mut job = TransferJob::new(local, remote, TransferDirection::Upload);
         job.source_retained = true;
@@ -775,12 +844,108 @@ impl Shell {
             Reselect::Reset => None,
             Reselect::KeepName => self.selected_name(),
         };
-        let Ok(entries) = listing::list_dir(&self.local_cwd) else {
-            self.status = format!("Couldn't open {}.", self.local_cwd.display());
+        self.start_local_list(LocalListJob {
+            path: self.local_cwd.clone(),
+            select,
+            previous,
+            commit: false,
+        });
+    }
+
+    fn start_local_list(&mut self, job: LocalListJob) {
+        self.local_list_gen = self.local_list_gen.wrapping_add(1);
+        self.local_list_pending = true;
+        let path = job.path.clone();
+        self.local_list_job = Some(job);
+        self.local_pump.list(self.local_list_gen, path);
+        #[cfg(test)]
+        self.wait_local_list();
+    }
+
+    #[cfg(test)]
+    fn wait_local_list(&mut self) {
+        let start = Instant::now();
+        while self.local_list_pending && start.elapsed() < Duration::from_secs(2) {
+            match self.local_pump.try_recv() {
+                Ok(event) => self.apply_local_event(event),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn apply_local_event(&mut self, event: LocalEvent) {
+        match event {
+            LocalEvent::Listed {
+                generation,
+                path,
+                entries,
+            } => {
+                if generation != self.local_list_gen {
+                    return;
+                }
+                // A listing for another directory is stale even when the
+                // generation matches. Leave the job pending for the real one.
+                if self
+                    .local_list_job
+                    .as_ref()
+                    .is_some_and(|job| job.path != path)
+                {
+                    return;
+                }
+                self.local_list_pending = false;
+                let Some(job) = self.local_list_job.take() else {
+                    return;
+                };
+                match entries {
+                    Ok(rows) => self.apply_local_list(job, rows),
+                    Err(_) => self.fail_local_list(job),
+                }
+            }
+            LocalEvent::Walked { generation, files } => {
+                if generation != self.local_walk_gen {
+                    return;
+                }
+                self.local_walk_pending = false;
+                if self.cancel_all {
+                    return;
+                }
+                match files {
+                    Ok(files) if files.is_empty() => {
+                        self.finish_batch_if_idle();
+                        self.pump_workers();
+                    }
+                    Ok(files) => {
+                        self.pending_scan.extend(files);
+                        self.drain_scan();
+                    }
+                    Err(err) => {
+                        self.status = err.clone();
+                        self.push_toast(err);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_local_list(&mut self, job: LocalListJob, entries: Vec<LocalEntry>) {
+        if job.commit {
+            self.local_cwd = job.path;
+            self.entries = entries;
+            self.marks.clear();
+            self.mark_anchor = None;
+            if matches!(self.nav_retry, Some(NavRetry::Local(_))) {
+                self.nav_retry = None;
+            }
+            self.reselect(job.previous);
+            self.reveal(PointerList::Local);
+            self.status = format!("Local cwd: {}", self.local_cwd.display());
             return;
-        };
+        }
         self.entries = entries;
-        match select {
+        match job.select {
             Reselect::Reset => {
                 self.marks.clear();
                 self.mark_anchor = None;
@@ -790,17 +955,52 @@ impl Shell {
                     .retain(|path| self.entries.iter().any(|entry| &entry.path_key() == path));
             }
         }
-        self.reselect(previous);
+        self.reselect(job.previous);
+    }
+
+    fn clamp_list_selection(&mut self) {
+        let local_len = self.visible_entries().len();
+        if local_len == 0 {
+            self.local_index = 0;
+        } else if self.local_index >= local_len {
+            self.local_index = local_len - 1;
+        }
+        let remote_len = self.remote_rows().len();
+        if remote_len == 0 {
+            self.remote_index = 0;
+        } else if self.remote_index >= remote_len {
+            self.remote_index = remote_len - 1;
+        }
+    }
+
+    fn fail_local_list(&mut self, job: LocalListJob) {
+        if job.commit {
+            self.nav_retry = Some(NavRetry::Local(job.path.display().to_string()));
+            self.status = format!(
+                "Couldn't open {}. Still in {}.",
+                job.path.display(),
+                self.local_cwd.display()
+            );
+            return;
+        }
+        self.status = format!("Couldn't open {}.", job.path.display());
     }
 
     fn visible_entries(&self) -> Vec<LocalEntry> {
-        listing::visible(
+        let rows = listing::visible(
             &self.entries,
             &self.filter_pattern,
             self.hide_dotfiles,
             self.sort_key,
             self.sort_asc,
-        )
+        );
+        if !self.show_compare || !self.differences_only {
+            return rows;
+        }
+        let badges = self.compare_badges();
+        rows.into_iter()
+            .filter(|entry| row_visible(badges.get(&entry.name).copied(), true))
+            .collect()
     }
 
     fn selected_name(&self) -> Option<String> {
@@ -836,32 +1036,16 @@ impl Shell {
         if path == self.local_cwd {
             return;
         }
-        let child = child_between(
+        let previous = child_between(
             &self.local_cwd.display().to_string(),
             &path.display().to_string(),
         );
-        match listing::list_dir(&path) {
-            Ok(entries) => {
-                self.local_cwd = path;
-                self.entries = entries;
-                self.marks.clear();
-                self.mark_anchor = None;
-                if matches!(self.nav_retry, Some(NavRetry::Local(_))) {
-                    self.nav_retry = None;
-                }
-                self.reselect(child);
-                self.reveal(PointerList::Local);
-                self.status = format!("Local cwd: {}", self.local_cwd.display());
-            }
-            Err(_) => {
-                self.nav_retry = Some(NavRetry::Local(path.display().to_string()));
-                self.status = format!(
-                    "Couldn't open {}. Still in {}.",
-                    path.display(),
-                    self.local_cwd.display()
-                );
-            }
-        }
+        self.start_local_list(LocalListJob {
+            path,
+            select: Reselect::Reset,
+            previous,
+            commit: true,
+        });
     }
 
     fn parent_local(&mut self) {
@@ -1203,7 +1387,7 @@ impl Shell {
         self.reveal(PointerList::Queue);
     }
 
-    fn compare_badges(&self) -> HashMap<String, &'static str> {
+    fn compare_badges(&self) -> HashMap<String, CompareBadge> {
         let mut badges = HashMap::new();
         if !self.show_compare {
             return badges;
@@ -1218,7 +1402,7 @@ impl Shell {
         for entry in local_files.iter().chain(self.remote_entries.iter()) {
             if let Some(badge) = classify_compare_indexed(&entry.name, &local_index, &remote_index)
             {
-                badges.insert(entry.name.clone(), badge.label());
+                badges.insert(entry.name.clone(), badge);
             }
         }
         badges
@@ -1232,8 +1416,22 @@ impl Shell {
             PointerList::Help | PointerList::KeyPicker => return,
         };
         match list {
-            PointerList::Local => self.local_scroll.scroll_to_item(index),
-            PointerList::Remote => self.remote_scroll.scroll_to_item(index),
+            PointerList::Local => {
+                let child = listing::painted_child_index(
+                    self.visible_entries().len(),
+                    self.local_index,
+                    LIST_WINDOW,
+                );
+                self.local_scroll.scroll_to_item(child);
+            }
+            PointerList::Remote => {
+                let child = listing::painted_child_index(
+                    self.remote_rows().len(),
+                    self.remote_index,
+                    LIST_WINDOW,
+                );
+                self.remote_scroll.scroll_to_item(child);
+            }
             PointerList::Queue => self.queue_scroll.scroll_to_item(index),
             PointerList::Help | PointerList::KeyPicker => {}
         }
@@ -1372,7 +1570,35 @@ impl Shell {
         while let Ok(event) = self.engine.try_recv() {
             self.apply_xfer(event);
         }
+        self.poll_local();
         self.poll_editor();
+    }
+
+    fn poll_local(&mut self) {
+        while let Ok(event) = self.local_pump.try_recv() {
+            self.apply_local_event(event);
+        }
+    }
+
+    fn arm_local_wake(&mut self, cx: &mut Context<Self>) {
+        if !self.options_tick || self.local_wake_armed {
+            return;
+        }
+        if !self.local_list_pending && !self.local_walk_pending {
+            return;
+        }
+        self.local_wake_armed = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.local_wake_armed = false;
+                shell.poll_jobs();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn header_busy(&self) -> bool {
@@ -1597,6 +1823,7 @@ impl Shell {
         self.remote_index = 0;
         self.remote_marks.clear();
         self.show_compare = false;
+        self.differences_only = false;
         self.inflight = None;
         self.busy_reason = None;
         self.connect_view = None;
@@ -1857,6 +2084,8 @@ impl Shell {
                     return;
                 }
                 if let Some(status) = self.fs_ok.take() {
+                    self.dir_snapshot = None;
+                    self.list_is_fresh = false;
                     self.status = status.clone();
                     self.list_ok_status = Some(status);
                 }
@@ -1934,9 +2163,17 @@ impl Shell {
     }
 
     fn remote_rows(&self) -> Vec<FileEntry> {
-        self.remote_listing()
+        let rows: Vec<FileEntry> = self
+            .remote_listing()
             .into_iter()
             .filter(|entry| self.name_visible(&entry.name))
+            .collect();
+        if !self.show_compare || !self.differences_only {
+            return rows;
+        }
+        let badges = self.compare_badges();
+        rows.into_iter()
+            .filter(|entry| row_visible(badges.get(&entry.name).copied(), true))
             .collect()
     }
 
@@ -2104,6 +2341,8 @@ impl Shell {
         self.clear_batch_report();
         if self.pending_scan.is_empty() && self.overwrite.is_none() {
             self.batch_policy = self.session_overwrite;
+            self.dir_snapshot = None;
+            self.list_is_fresh = false;
         }
         let verb = if delete_source {
             "Moving"
@@ -2119,14 +2358,16 @@ impl Shell {
         };
         let walk_before = self.walk_queue.len();
         let awaiting_before = self.awaiting_list;
+        let local_walk_before = self.local_walk_pending;
         let built = match direction {
             TransferDirection::Upload => self.uploads_from_local(delete_source),
             TransferDirection::Download => self.downloads_from_remote(delete_source),
         };
         match built {
             Ok(files) => {
-                let walk_started =
-                    self.walk_queue.len() > walk_before || (self.awaiting_list && !awaiting_before);
+                let walk_started = self.walk_queue.len() > walk_before
+                    || (self.awaiting_list && !awaiting_before)
+                    || (self.local_walk_pending && !local_walk_before);
                 if files.is_empty() && !walk_started {
                     return;
                 }
@@ -2145,8 +2386,9 @@ impl Shell {
         }
     }
 
-    fn uploads_from_local(&self, delete_source: bool) -> Result<Vec<PendingFile>, String> {
+    fn uploads_from_local(&mut self, delete_source: bool) -> Result<Vec<PendingFile>, String> {
         let mut files = Vec::new();
+        let mut roots = Vec::new();
         for entry in self.local_action_entries() {
             if is_dot_or_dotdot(&entry.name) {
                 continue;
@@ -2154,12 +2396,7 @@ impl Shell {
             if entry.is_dir() {
                 let remote_root = session::join_remote(&self.remote_cwd, &entry.name)
                     .map_err(|err| err.to_string())?;
-                let mut walked = xfer::walk_local_files(&entry.path, &remote_root)
-                    .map_err(|err| err.to_string())?;
-                for file in &mut walked {
-                    file.delete_source = delete_source;
-                }
-                files.append(&mut walked);
+                roots.push((entry.path.clone(), remote_root));
             } else {
                 let remote_path = session::join_remote(&self.remote_cwd, &entry.name)
                     .map_err(|err| err.to_string())?;
@@ -2171,7 +2408,21 @@ impl Shell {
                 files.push(file);
             }
         }
+        if !roots.is_empty() {
+            self.begin_local_walk(roots, delete_source);
+        }
         Ok(files)
+    }
+
+    fn begin_local_walk(&mut self, roots: Vec<(PathBuf, String)>, delete_source: bool) {
+        self.walk_cancel.store(true, Ordering::Relaxed);
+        self.local_walk_gen = self.local_walk_gen.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.walk_cancel = Arc::clone(&cancel);
+        self.local_walk_pending = true;
+        self.local_pump
+            .walk(self.local_walk_gen, roots, delete_source, cancel);
+        self.status = "busy: scanning folder".to_string();
     }
 
     fn downloads_from_remote(&mut self, delete_source: bool) -> Result<Vec<PendingFile>, String> {
@@ -2351,16 +2602,8 @@ impl Shell {
         }
         while let Some(file) = self.pending_scan.front().cloned() {
             let stat = match file.direction {
-                TransferDirection::Download => self.stat_local_dest(&file),
-                TransferDirection::Upload => {
-                    if let Some(tree) = self.engine.fake() {
-                        let tree = tree.lock().unwrap_or_else(|err| err.into_inner());
-                        Some(xfer::stat_fake_upload(&tree, &file.remote_path))
-                    } else {
-                        self.request_upload_stat(&file);
-                        return;
-                    }
-                }
+                TransferDirection::Download => Some(self.stat_download(&file)),
+                TransferDirection::Upload => self.stat_upload(&file),
             };
             let Some(stat) = stat else {
                 return;
@@ -2373,8 +2616,7 @@ impl Shell {
         self.pump_workers();
     }
 
-    fn stat_local_dest(&self, file: &PendingFile) -> Option<xfer::DestStat> {
-        let path = Path::new(&file.local_path);
+    fn stat_one_local(&self, path: &Path) -> xfer::DestStat {
         let exists = std::fs::symlink_metadata(path).is_ok();
         let modified = if exists {
             std::fs::metadata(path)
@@ -2384,20 +2626,175 @@ impl Shell {
         } else {
             None
         };
-        let names = path
-            .parent()
-            .and_then(|parent| std::fs::read_dir(parent).ok())
-            .map(|read| {
-                read.flatten()
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some(xfer::DestStat {
+        xfer::DestStat {
             exists,
             modified,
+            names: Vec::new(),
+        }
+    }
+
+    fn snapshot_local_dir(&self, parent: &Path, key: &str) -> Option<xfer::DirSnapshot> {
+        let read = std::fs::read_dir(parent).ok()?;
+        let mut names = Vec::new();
+        let mut modified = HashMap::new();
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .map(chrono::DateTime::<chrono::Utc>::from);
+            names.push(name.clone());
+            modified.insert(name, mtime);
+        }
+        Some(xfer::DirSnapshot {
+            key: key.to_string(),
             names,
+            modified,
         })
+    }
+
+    fn stat_download(&mut self, file: &PendingFile) -> xfer::DestStat {
+        let path = Path::new(&file.local_path);
+        let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        else {
+            return self.stat_one_local(path);
+        };
+        let key = format!("local:{}", parent.display());
+        let cached = self
+            .dir_snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.key == key);
+        if !cached {
+            match self.snapshot_local_dir(parent, &key) {
+                Some(snap) => self.dir_snapshot = Some(snap),
+                None => return self.stat_one_local(path),
+            }
+        }
+        let name = xfer::base_name(&file.local_path);
+        self.dir_snapshot
+            .as_ref()
+            .filter(|snap| snap.key == key)
+            .map(|snap| xfer::dest_from_snapshot(snap, name))
+            .unwrap_or_else(|| self.stat_one_local(path))
+    }
+
+    fn stat_upload(&mut self, file: &PendingFile) -> Option<xfer::DestStat> {
+        let parent = session::parent_remote(&file.remote_path);
+        let name = xfer::base_name(&file.remote_path).to_string();
+        let key = format!("remote:{parent}");
+        if let Some(stat) = self
+            .dir_snapshot
+            .as_ref()
+            .filter(|snap| snap.key == key)
+            .map(|snap| xfer::dest_from_snapshot(snap, &name))
+        {
+            return Some(stat);
+        }
+        if self.engine.fake().is_some() {
+            let snap = self.fake_parent_snapshot(&parent, &key);
+            self.dir_snapshot = Some(snap);
+            return self
+                .dir_snapshot
+                .as_ref()
+                .map(|snap| xfer::dest_from_snapshot(snap, &name));
+        }
+        self.request_upload_stat(file);
+        None
+    }
+
+    fn fake_parent_snapshot(&mut self, parent: &str, key: &str) -> xfer::DirSnapshot {
+        self.batch_list_calls = self.batch_list_calls.saturating_add(1);
+        let handle = self.engine.fake().expect("fake upload tree");
+        let tree = handle.lock().unwrap_or_else(|err| err.into_inner());
+        let names = tree.dir_names(parent);
+        let mut modified = HashMap::new();
+        if let Some(rows) = tree.dirs.get(parent) {
+            for entry in rows {
+                modified.insert(entry.name.clone(), entry.modified);
+            }
+        }
+        for name in &names {
+            modified.entry(name.clone()).or_insert(None);
+        }
+        xfer::DirSnapshot {
+            key: key.to_string(),
+            names,
+            modified,
+        }
+    }
+
+    fn store_remote_rows(&mut self, parent: &str, entries: &[FileEntry]) {
+        let mut names = Vec::with_capacity(entries.len());
+        let mut modified = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            names.push(entry.name.clone());
+            modified.insert(entry.name.clone(), entry.modified);
+        }
+        self.dir_snapshot = Some(xfer::DirSnapshot {
+            key: format!("remote:{parent}"),
+            names,
+            modified,
+        });
+    }
+
+    fn cached_dest_exists(&self, file: &PendingFile) -> bool {
+        let (key, name) = match file.direction {
+            TransferDirection::Upload => (
+                format!("remote:{}", session::parent_remote(&file.remote_path)),
+                xfer::base_name(&file.remote_path).to_string(),
+            ),
+            TransferDirection::Download => {
+                let path = Path::new(&file.local_path);
+                let Some(parent) = path.parent() else {
+                    return false;
+                };
+                (
+                    format!("local:{}", parent.display()),
+                    xfer::base_name(&file.local_path).to_string(),
+                )
+            }
+        };
+        self.dir_snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.key == key && snap.modified.contains_key(&name))
+    }
+
+    fn restat_local_file(&mut self, file: &mut PendingFile) {
+        let stat = self.stat_one_local(Path::new(&file.local_path));
+        file.dest_modified = stat.modified;
+        let name = xfer::base_name(&file.local_path).to_string();
+        if let Some(snap) = self.dir_snapshot.as_mut() {
+            if stat.exists {
+                snap.modified.insert(name, stat.modified);
+            } else {
+                snap.modified.remove(&name);
+            }
+        }
+    }
+
+    fn restat_fake_upload(&mut self, file: &mut PendingFile) {
+        let parent = session::parent_remote(&file.remote_path);
+        let name = xfer::base_name(&file.remote_path).to_string();
+        let Some(tree) = self.engine.fake() else {
+            return;
+        };
+        self.batch_entry_calls = self.batch_entry_calls.saturating_add(1);
+        let tree = tree.lock().unwrap_or_else(|err| err.into_inner());
+        let found = tree.dir_entry(&parent, &name);
+        let exists = found.is_some();
+        let modified = found.and_then(|entry| entry.modified);
+        drop(tree);
+        file.dest_modified = modified;
+        if let Some(snap) = self.dir_snapshot.as_mut() {
+            if exists {
+                snap.modified.insert(name, modified);
+            } else {
+                snap.modified.remove(&name);
+            }
+        }
     }
 
     fn request_upload_stat(&mut self, file: &PendingFile) {
@@ -2426,15 +2823,16 @@ impl Shell {
         match xfer::resolve_conflict(stat.exists, newer, self.batch_policy) {
             DrainStep::Enqueue => {
                 self.pending_scan.pop_front();
-                self.enqueue_resolved(file);
-                true
+                self.enqueue_resolved(file)
             }
             DrainStep::Skip => {
+                self.list_is_fresh = false;
                 self.pending_scan.pop_front();
                 self.batch_skipped.push(file.remote_path);
                 true
             }
             DrainStep::Prompt => {
+                self.list_is_fresh = false;
                 self.overwrite = Some(file);
                 self.status = "Destination exists".to_string();
                 false
@@ -2442,8 +2840,7 @@ impl Shell {
             DrainStep::RenameAuto => {
                 self.pending_scan.pop_front();
                 self.auto_rename(&mut file);
-                self.enqueue_resolved(file);
-                true
+                self.enqueue_resolved(file)
             }
         }
     }
@@ -2509,9 +2906,32 @@ impl Shell {
         destination_name_taken(name, &live, &queued)
     }
 
-    fn enqueue_resolved(&mut self, mut file: PendingFile) {
+    fn enqueue_resolved(&mut self, mut file: PendingFile) -> bool {
+        if self.cached_dest_exists(&file) {
+            match file.direction {
+                TransferDirection::Download => self.restat_local_file(&mut file),
+                TransferDirection::Upload if self.engine.fake().is_some() => {
+                    self.restat_fake_upload(&mut file);
+                }
+                TransferDirection::Upload if self.list_is_fresh => {}
+                TransferDirection::Upload => {
+                    self.pending_scan.push_front(file);
+                    self.request_upload_stat_from_front();
+                    return false;
+                }
+            }
+        }
+        self.list_is_fresh = false;
         file.checked = true;
         self.enqueue_file(file);
+        true
+    }
+
+    fn request_upload_stat_from_front(&mut self) {
+        let Some(file) = self.pending_scan.front().cloned() else {
+            return;
+        };
+        self.request_upload_stat(&file);
     }
 
     fn enqueue_file(&mut self, file: PendingFile) {
@@ -2533,6 +2953,7 @@ impl Shell {
             && self.walk_queue.is_empty()
             && self.overwrite.is_none()
             && !self.awaiting_list
+            && !self.local_walk_pending
         {
             self.batch_policy = self.session_overwrite;
             self.publish_batch_report();
@@ -2572,6 +2993,7 @@ impl Shell {
             || !self.walk_queue.is_empty()
             || self.overwrite.is_some()
             || self.awaiting_list
+            || self.local_walk_pending
         {
             return;
         }
@@ -2637,20 +3059,26 @@ impl Shell {
             return;
         };
         self.overwrite = None;
-        match step {
+        let resume = match step {
             DrainStep::Enqueue => self.enqueue_resolved(file),
             DrainStep::Skip => {
+                self.list_is_fresh = false;
                 self.batch_skipped.push(file.remote_path);
+                true
             }
             DrainStep::RenameAuto => {
                 self.auto_rename(&mut file);
-                self.enqueue_resolved(file);
+                self.enqueue_resolved(file)
             }
             DrainStep::Prompt => {
+                self.list_is_fresh = false;
                 self.pending_scan.push_front(file);
+                false
             }
+        };
+        if resume {
+            self.drain_scan();
         }
-        self.drain_scan();
     }
 
     fn open_rename(&mut self) {
@@ -2898,12 +3326,18 @@ impl Shell {
                     return;
                 };
                 let name = xfer::base_name(&file.remote_path).to_string();
-                let found = entries.iter().find(|entry| entry.name == name);
-                let stat = xfer::DestStat {
-                    exists: found.is_some(),
-                    modified: found.and_then(|entry| entry.modified),
-                    names: entries.into_iter().map(|entry| entry.name).collect(),
-                };
+                let parent = session::parent_remote(&file.remote_path);
+                self.store_remote_rows(&parent, &entries);
+                self.list_is_fresh = true;
+                let stat = self
+                    .dir_snapshot
+                    .as_ref()
+                    .map(|snap| xfer::dest_from_snapshot(snap, &name))
+                    .unwrap_or(xfer::DestStat {
+                        exists: false,
+                        modified: None,
+                        names: Vec::new(),
+                    });
                 if self.apply_dest_stat(stat) {
                     self.drain_scan();
                 }
@@ -3153,6 +3587,11 @@ impl Shell {
         self.rename_field = None;
         self.awaiting_list = false;
         self.stat_token = self.stat_token.wrapping_add(1);
+        self.walk_cancel.store(true, Ordering::Relaxed);
+        self.local_walk_gen = self.local_walk_gen.wrapping_add(1);
+        self.local_walk_pending = false;
+        self.dir_snapshot = None;
+        self.list_is_fresh = false;
         self.status = "Cancel requested for active transfers".to_string();
         self.sync_transfer_flag();
     }
@@ -3181,7 +3620,8 @@ impl Shell {
         if self.transfer_active && active == 0 {
             active = 1;
         }
-        let scanning = self.pending_scan.len() + self.walk_queue.len();
+        let scanning =
+            self.pending_scan.len() + self.walk_queue.len() + usize::from(self.local_walk_pending);
         (pending, scanning, active)
     }
 
@@ -3583,11 +4023,24 @@ impl Shell {
                 }
                 "shift-c" => {
                     self.show_compare = !self.show_compare;
+                    if !self.show_compare {
+                        self.differences_only = false;
+                    }
+                    self.clamp_list_selection();
+                    return;
+                }
+                "shift-v" => {
+                    self.differences_only = !self.differences_only;
+                    if self.differences_only {
+                        self.show_compare = true;
+                    }
+                    self.clamp_list_selection();
                     return;
                 }
                 "escape" => {
                     if self.show_compare {
                         self.show_compare = false;
+                        self.differences_only = false;
                     } else {
                         self.clear_focused_marks();
                     }
@@ -5102,6 +5555,13 @@ impl Shell {
             "compare:{}",
             if self.show_compare { "on" } else { "off" }
         ));
+        lines.push(format!(
+            "compare-diff:{}",
+            if self.differences_only { "on" } else { "off" }
+        ));
+        if self.show_compare {
+            lines.push(format!("compare-note:{EQUAL_MEANS}"));
+        }
         let badges = self.compare_badges();
         for (index, entry) in self.visible_entries().iter().enumerate() {
             let cursor = if index == self.local_index && self.pane == Pane::Local {
@@ -5121,7 +5581,7 @@ impl Shell {
                 entry.marker()
             ));
             if let Some(badge) = badges.get(&entry.name) {
-                lines.push(format!("compare-local:{}={badge}", entry.name));
+                lines.push(format!("compare-local:{}={}", entry.name, badge.label()));
             }
         }
         if self.connected {
@@ -5158,7 +5618,7 @@ impl Shell {
                 entry.name, entry.size
             ));
             if let Some(badge) = badges.get(&entry.name) {
-                lines.push(format!("compare-remote:{}={badge}", entry.name));
+                lines.push(format!("compare-remote:{}={}", entry.name, badge.label()));
             }
         }
         lines.push(format!(
@@ -6314,6 +6774,7 @@ impl Focusable for Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_jobs();
+        self.arm_local_wake(cx);
         let hits = self.form_hits();
         if self.quit && self.quit_runtime {
             cx.quit();
@@ -6328,11 +6789,15 @@ impl Render for Shell {
         let busy = self.header_busy_text();
         let badges = self.compare_badges();
         let local_focused = self.pane == Pane::Local;
-        let entries: Vec<ListedRow> = self
-            .visible_entries()
-            .into_iter()
+        let local_visible = self.visible_entries();
+        let local_total = local_visible.len();
+        let local_window = listing::row_window(local_total, self.local_index, LIST_WINDOW);
+        let local_start = local_window.start;
+        let entries: Vec<ListedRow> = local_visible[local_window]
+            .iter()
             .enumerate()
-            .map(|(index, entry)| {
+            .map(|(offset, entry)| {
+                let index = local_start + offset;
                 let star = if self.marks.contains(&entry.path_key()) {
                     "* "
                 } else {
@@ -6340,7 +6805,7 @@ impl Render for Shell {
                 };
                 let badge = badges
                     .get(&entry.name)
-                    .map(|label| format!("{label} "))
+                    .map(|badge| format!("{} ", badge.label()))
                     .unwrap_or_default();
                 ListedRow {
                     index,
@@ -6355,7 +6820,7 @@ impl Render for Shell {
             .collect();
         let path_segments = listing::split_local_path(&self.local_cwd);
         let marked = self.marks.len();
-        let sort_label = if marked > 0 {
+        let mut sort_label = if marked > 0 {
             format!(
                 "Local  {} {}  {marked} marked",
                 self.sort_key.label(),
@@ -6368,6 +6833,13 @@ impl Render for Shell {
                 if self.sort_asc { "asc" } else { "desc" }
             )
         };
+        if self.show_compare {
+            sort_label.push_str("  ");
+            sort_label.push_str(EQUAL_MEANS);
+            if self.differences_only {
+                sort_label.push_str("  differences");
+            }
+        }
         let filter_label = self.filter_bar_text();
         let sites: Vec<(usize, String, bool)> = self
             .sites
@@ -6404,14 +6876,18 @@ impl Render for Shell {
         };
         let remote_segments = listing::split_remote_path(&self.remote_cwd);
         let remote_focused = self.pane == Pane::Remote;
-        let remote_rows: Vec<ListedRow> = self
-            .remote_rows()
-            .into_iter()
+        let remote_visible = self.remote_rows();
+        let remote_total = remote_visible.len();
+        let remote_window = listing::row_window(remote_total, self.remote_index, LIST_WINDOW);
+        let remote_start = remote_window.start;
+        let remote_rows: Vec<ListedRow> = remote_visible[remote_window]
+            .iter()
             .enumerate()
-            .map(|(index, entry)| {
+            .map(|(offset, entry)| {
+                let index = remote_start + offset;
                 let kind = if entry.is_dir() { "dir" } else { "file" };
                 let star = if self
-                    .remote_mark_key(&entry)
+                    .remote_mark_key(entry)
                     .is_some_and(|key| self.remote_marks.contains(&key))
                 {
                     "* "
@@ -6420,7 +6896,7 @@ impl Render for Shell {
                 };
                 let badge = badges
                     .get(&entry.name)
-                    .map(|label| format!("{label} "))
+                    .map(|badge| format!("{} ", badge.label()))
                     .unwrap_or_default();
                 ListedRow {
                     index,
@@ -6511,6 +6987,13 @@ impl Render for Shell {
                 cx.stop_propagation();
                 cx.notify();
             }));
+        if local_start > 0 {
+            list = list.child(
+                div()
+                    .id("local-spacer-above")
+                    .h(px(row * local_start as f32)),
+            );
+        }
         for entry in &entries {
             let index = entry.index;
             let on = entry.selected;
@@ -6540,6 +7023,14 @@ impl Render for Shell {
                         }),
                     )
                     .child(name_size_modified(entry, paint)),
+            );
+        }
+        let local_tail = local_total.saturating_sub(local_start + entries.len());
+        if local_tail > 0 {
+            list = list.child(
+                div()
+                    .id("local-spacer-below")
+                    .h(px(row * local_tail as f32)),
             );
         }
 
@@ -6691,6 +7182,8 @@ impl Render for Shell {
                             title: &remote_title,
                             segments: &remote_segments,
                             rows: &remote_rows,
+                            row_start: remote_start,
+                            row_total: remote_total,
                             offers: &offers,
                             upload: &upload_label,
                             download: &download_label,
@@ -7625,6 +8118,8 @@ struct RemoteColumn<'a> {
     title: &'a str,
     segments: &'a [listing::PathSegment],
     rows: &'a [ListedRow],
+    row_start: usize,
+    row_total: usize,
     offers: &'a [&'static str],
     upload: &'a str,
     download: &'a str,
@@ -7639,6 +8134,8 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
         title,
         segments,
         rows,
+        row_start,
+        row_total,
         offers,
         upload,
         download,
@@ -7661,6 +8158,13 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
             cx.stop_propagation();
             cx.notify();
         }));
+    if row_start > 0 {
+        list = list.child(
+            div()
+                .id("remote-spacer-above")
+                .h(px(row * row_start as f32)),
+        );
+    }
     for row_entry in rows {
         let index = row_entry.index;
         let on = row_entry.selected;
@@ -7690,6 +8194,14 @@ fn remote_column(cx: &mut Context<Shell>, column: RemoteColumn<'_>) -> gpui::Div
                     }),
                 )
                 .child(name_size_modified(row_entry, paint)),
+        );
+    }
+    let remote_tail = row_total.saturating_sub(row_start + rows.len());
+    if remote_tail > 0 {
+        list = list.child(
+            div()
+                .id("remote-spacer-below")
+                .h(px(row * remote_tail as f32)),
         );
     }
     div()

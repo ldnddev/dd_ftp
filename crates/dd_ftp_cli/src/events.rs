@@ -194,6 +194,11 @@ pub(crate) fn handle_key(
         return Ok(LoopControl::Continue);
     }
 
+    if !app.any_modal_open() && key.code == KeyCode::Char('V') {
+        reduce(app, Action::ToggleDifferences);
+        return Ok(LoopControl::Continue);
+    }
+
     if app.is_choice_prompt() {
         let Some(PromptKind::Choice(kind)) = app.prompt_kind else {
             return Ok(LoopControl::Continue);

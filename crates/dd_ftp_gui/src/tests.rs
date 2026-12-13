@@ -1076,7 +1076,7 @@ fn overwrite_skip_leaves_the_remote_bytes(cx: &mut TestAppContext) {
         assert!(text.contains("newer:"), "{text}");
         shell.handle_key("s", cx);
         let text = shell.visible_text();
-        assert!(text.contains("Skipped payload.txt"), "{text}");
+        assert!(text.contains("Skipped /payload.txt"), "{text}");
         assert!(!text.contains("overwrite:payload.txt"), "{text}");
         assert_eq!(
             tree.lock().unwrap().bytes("/payload.txt"),
@@ -2224,6 +2224,143 @@ fn rename_refuses_a_name_that_is_already_listed(cx: &mut TestAppContext) {
         );
         assert!(!text.contains("password"), "{text}");
     });
+}
+
+#[gpui::test]
+fn download_walks_every_marked_folder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = trusted_tree();
+    {
+        let mut guard = tree.lock().unwrap();
+        guard.put_bytes("/alpha/a.txt", b"aaa");
+        guard.put_bytes("/alpha/nested/deep.txt", b"deep");
+        guard.put_bytes("/beta/b.txt", b"bbb");
+        guard.put_bytes("/loose.txt", b"loose");
+    }
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        mark_remote(shell, cx, "alpha");
+        mark_remote(shell, cx, "beta");
+        mark_remote(shell, cx, "loose.txt");
+        shell.handle_key("d", cx);
+        let text = until_downloads(
+            shell,
+            dir.path(),
+            &[
+                ("alpha/a.txt", b"aaa".as_slice()),
+                ("alpha/nested/deep.txt", b"deep".as_slice()),
+                ("beta/b.txt", b"bbb".as_slice()),
+                ("loose.txt", b"loose".as_slice()),
+            ],
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("alpha/a.txt")).unwrap(),
+            b"aaa"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("alpha/nested/deep.txt")).unwrap(),
+            b"deep"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("beta/b.txt")).unwrap(),
+            b"bbb"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("loose.txt")).unwrap(),
+            b"loose"
+        );
+        assert!(text.contains("queue:pending=0 active=0"), "{text}");
+        assert!(!text.contains("password"), "{text}");
+    });
+}
+
+#[gpui::test]
+fn download_reports_skipped_and_failed_paths_together(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("loose.txt"), b"keep-local").unwrap();
+    let tree = trusted_tree();
+    {
+        let mut guard = tree.lock().unwrap();
+        guard.put_bytes("/good/a.txt", b"aaa");
+        guard.put_bytes("/missing/placeholder.txt", b"gone");
+        guard.dirs.remove("/missing");
+        guard.files.remove("/missing/placeholder.txt");
+        guard.put_bytes("/loose.txt", b"loose");
+    }
+    let mut options = opts(dir.path());
+    options.backend = crate::session::Backend::Fake(std::sync::Arc::clone(&tree));
+    let shell = mount(cx, options);
+    shell.update(cx, |shell, cx| {
+        connect_sftp(shell, cx);
+        mark_remote(shell, cx, "good");
+        mark_remote(shell, cx, "missing");
+        mark_remote(shell, cx, "loose.txt");
+        shell.handle_key("d", cx);
+        let text = until(shell, "overwrite:loose.txt");
+        assert!(text.contains("overwrite:loose.txt"), "{text}");
+        shell.handle_key("n", cx);
+        let text = until_downloads(shell, dir.path(), &[("good/a.txt", b"aaa")]);
+        let status = text
+            .lines()
+            .find(|line| line.starts_with("status:"))
+            .unwrap_or("");
+        assert!(status.contains("Skipped /loose.txt"), "{text}");
+        assert!(
+            status.contains("Failed /missing (failed reading remote path: /missing)"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("loose.txt")).unwrap(),
+            b"keep-local"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("good/a.txt")).unwrap(),
+            b"aaa"
+        );
+        assert!(!dir.path().join("missing").exists(), "{text}");
+        assert!(!text.contains("password"), "{text}");
+    });
+}
+
+fn until_downloads(shell: &mut Shell, dir: &Path, files: &[(&str, &[u8])]) -> String {
+    let mut last = String::new();
+    for _ in 0..100 {
+        shell.poll_jobs();
+        last = shell.visible_text();
+        let ready = files
+            .iter()
+            .all(|(name, bytes)| std::fs::read(dir.join(name)).ok().as_deref() == Some(*bytes));
+        if ready && last.contains("queue:pending=0 active=0") && !last.contains("busy:") {
+            return last;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    last
+}
+
+fn mark_remote(shell: &mut Shell, cx: &mut gpui::Context<Shell>, name: &str) {
+    shell.handle_key("2", cx);
+    for _ in 0..40 {
+        shell.handle_key("up", cx);
+    }
+    for _ in 0..40 {
+        let selected = shell.visible_text().lines().any(|line| {
+            line.strip_prefix("remote-row:>").and_then(|rest| {
+                rest.trim_start_matches(['*', ' '])
+                    .split_whitespace()
+                    .next()
+            }) == Some(name)
+        });
+        if selected {
+            shell.handle_key("space", cx);
+            return;
+        }
+        shell.handle_key("down", cx);
+    }
+    panic!("no remote row {name}\n{}", shell.visible_text());
 }
 
 fn focus_local_name(shell: &mut Shell, cx: &mut gpui::Context<Shell>, name: &str) {

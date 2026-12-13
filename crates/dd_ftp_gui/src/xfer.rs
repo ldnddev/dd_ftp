@@ -14,7 +14,7 @@ use dd_ftp_app::{OverwritePolicy, PendingFile};
 #[cfg(test)]
 use dd_ftp_core::COPIED_SOURCE_RETAINED;
 use dd_ftp_core::{
-    ConnectionInfo, EntryKind, FileEntry, LocalStage, Protocol, RemoteSession, SourceDelete,
+    ConnectionInfo, FileEntry, LocalStage, Protocol, RemoteSession, SourceDelete,
     TransferDirection, TransferJob, delete_local_source, is_source_retained, replace_refused,
     source_retained_error, staged_partial,
 };
@@ -183,48 +183,6 @@ pub fn walk_local_files(root: &Path, remote_root: &str) -> Result<Vec<PendingFil
                     direction: TransferDirection::Upload,
                     size_bytes: Some(meta.len()),
                     source_modified: meta.modified().ok().map(DateTime::<Utc>::from),
-                    dest_modified: None,
-                    delete_source: false,
-                    checked: false,
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-pub fn walk_remote_tree(
-    tree: &FakeTree,
-    remote_root: &str,
-    local_root: &Path,
-) -> Result<Vec<PendingFile>> {
-    let mut out = Vec::new();
-    let mut stack = vec![(remote_root.to_string(), local_root.to_path_buf())];
-    while let Some((remote_dir, local_dir)) = stack.pop() {
-        let Some(entries) = tree.dirs.get(&remote_dir) else {
-            anyhow::bail!("failed reading remote path: {remote_dir}");
-        };
-        for entry in entries {
-            if entry.name == "." || entry.name == ".." {
-                continue;
-            }
-            if entry.kind == EntryKind::Directory {
-                let child_remote = session::join_remote(&remote_dir, &entry.name)?;
-                let child_local = safe_local_child(&local_dir, &entry.name)?;
-                stack.push((child_remote, child_local));
-            } else {
-                let remote_path = if entry.path.starts_with('/') {
-                    entry.path.clone()
-                } else {
-                    session::join_remote(&remote_dir, &entry.name)?
-                };
-                let local_path = safe_local_child(&local_dir, &entry.name)?;
-                out.push(PendingFile {
-                    local_path: local_path.to_string_lossy().into_owned(),
-                    remote_path,
-                    direction: TransferDirection::Download,
-                    size_bytes: Some(entry.size),
-                    source_modified: entry.modified,
                     dest_modified: None,
                     delete_source: false,
                     checked: false,

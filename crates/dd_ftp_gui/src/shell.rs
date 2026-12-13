@@ -380,6 +380,10 @@ pub struct Shell {
     pending_scan: VecDeque<PendingFile>,
     walk_queue: VecDeque<WalkRoot>,
     walk_list: bool,
+    batch_skipped: Vec<String>,
+    batch_failed: Vec<String>,
+    /// Kept until the batch's transfers finish, then put back in the status.
+    batch_report: Option<String>,
     batch_policy: OverwritePolicy,
     listed_names: Vec<String>,
     stat_token: u64,
@@ -508,6 +512,9 @@ impl Shell {
             pending_scan: VecDeque::new(),
             walk_queue: VecDeque::new(),
             walk_list: false,
+            batch_skipped: Vec::new(),
+            batch_failed: Vec::new(),
+            batch_report: None,
             batch_policy: OverwritePolicy::Ask,
             listed_names: Vec::new(),
             stat_token: 0,
@@ -1808,6 +1815,7 @@ impl Shell {
             return;
         }
         self.cancel_all = false;
+        self.clear_batch_report();
         if self.pending_scan.is_empty() && self.overwrite.is_none() {
             self.batch_policy = self.session_overwrite;
         }
@@ -1861,7 +1869,7 @@ impl Shell {
 
     fn downloads_from_remote(&mut self, delete_source: bool) -> Result<Vec<PendingFile>, String> {
         let mut files = Vec::new();
-        let mut live_dirs = Vec::new();
+        let mut roots = Vec::new();
         for entry in self.remote_action_entries() {
             if is_dot_or_dotdot(&entry.name) {
                 continue;
@@ -1871,17 +1879,11 @@ impl Shell {
             if entry.is_dir() {
                 let local_root = xfer::safe_local_child(&self.local_cwd, &entry.name)
                     .map_err(|err| err.to_string())?;
-                if let Some(tree) = self.engine.fake() {
-                    let tree = tree.lock().unwrap_or_else(|err| err.into_inner());
-                    let mut walked = xfer::walk_remote_tree(&tree, &remote_path, &local_root)
-                        .map_err(|err| err.to_string())?;
-                    for file in &mut walked {
-                        file.delete_source = delete_source;
-                    }
-                    files.append(&mut walked);
-                } else {
-                    live_dirs.push((remote_path, local_root, delete_source));
-                }
+                roots.push(WalkRoot {
+                    remote_path,
+                    local_root: local_root.display().to_string(),
+                    delete_source,
+                });
             } else {
                 let local_path = xfer::safe_local_child(&self.local_cwd, &entry.name)
                     .map_err(|err| err.to_string())?;
@@ -1896,25 +1898,15 @@ impl Shell {
                 files.push(file);
             }
         }
-        if let Some((remote_root, local_root, delete_source)) = live_dirs.first() {
-            self.pending_scan.extend(files);
-            self.begin_live_walk(remote_root.clone(), local_root.clone(), *delete_source);
-            return Ok(Vec::new());
+        if roots.is_empty() {
+            return Ok(files);
         }
-        Ok(files)
-    }
-
-    fn begin_live_walk(&mut self, remote_root: String, local_root: PathBuf, delete_source: bool) {
-        let Some(info) = self.active_connection.clone() else {
-            self.reject("Not connected");
-            return;
-        };
-        self.walk_queue.push_front(WalkRoot {
-            remote_path: remote_root,
-            local_root: local_root.display().to_string(),
-            delete_source,
-        });
-        self.list_walk_front(info);
+        self.pending_scan.extend(files);
+        self.walk_queue.extend(roots);
+        if let Some(info) = self.active_connection.clone() {
+            self.list_walk_front(info);
+        }
+        Ok(Vec::new())
     }
 
     fn list_walk_front(&mut self, info: ConnectionInfo) {
@@ -2077,7 +2069,7 @@ impl Shell {
             }
             DrainStep::Skip => {
                 self.pending_scan.pop_front();
-                self.status = format!("Skipped {}", xfer::base_name(&file.remote_path));
+                self.batch_skipped.push(file.remote_path);
                 true
             }
             DrainStep::Prompt => {
@@ -2181,7 +2173,59 @@ impl Shell {
             && !self.awaiting_list
         {
             self.batch_policy = self.session_overwrite;
+            self.publish_batch_report();
         }
+    }
+
+    fn record_failed(&mut self, path: &str, error: &str) {
+        self.batch_failed.push(format!("{path} ({error})"));
+    }
+
+    fn publish_batch_report(&mut self) {
+        if self.batch_skipped.is_empty() && self.batch_failed.is_empty() {
+            return;
+        }
+        let mut parts = Vec::new();
+        if !self.batch_skipped.is_empty() {
+            parts.push(format!("Skipped {}", self.batch_skipped.join(", ")));
+        }
+        if !self.batch_failed.is_empty() {
+            parts.push(format!("Failed {}", self.batch_failed.join(", ")));
+        }
+        let sentence = session::redact(&parts.join(". "), self.password_secret());
+        self.batch_skipped.clear();
+        self.batch_failed.clear();
+        self.status = sentence.clone();
+        self.push_toast(sentence.clone());
+        if self.active_jobs > 0 || !self.queue.pending.is_empty() || !self.queue.active.is_empty() {
+            self.batch_report = Some(sentence);
+        }
+    }
+
+    fn restore_batch_report(&mut self) {
+        if self.active_jobs != 0
+            || !self.queue.pending.is_empty()
+            || !self.queue.active.is_empty()
+            || !self.pending_scan.is_empty()
+            || !self.walk_queue.is_empty()
+            || self.overwrite.is_some()
+            || self.awaiting_list
+        {
+            return;
+        }
+        let Some(report) = self.batch_report.take() else {
+            return;
+        };
+        self.status = report.clone();
+        if matches!(self.inflight, Some(InFlight::List { .. })) {
+            self.list_ok_status = Some(report);
+        }
+    }
+
+    fn clear_batch_report(&mut self) {
+        self.batch_skipped.clear();
+        self.batch_failed.clear();
+        self.batch_report = None;
     }
 
     fn overwrite_key(&mut self, key: &str) {
@@ -2212,6 +2256,7 @@ impl Shell {
             "escape" => {
                 self.overwrite = None;
                 self.pending_scan.clear();
+                self.clear_batch_report();
                 self.batch_policy = self.session_overwrite;
                 self.status = "Transfer batch aborted".to_string();
                 self.pump_workers();
@@ -2233,7 +2278,7 @@ impl Shell {
         match step {
             DrainStep::Enqueue => self.enqueue_resolved(file),
             DrainStep::Skip => {
-                self.status = format!("Skipped {}", xfer::base_name(&file.remote_path));
+                self.batch_skipped.push(file.remote_path);
             }
             DrainStep::RenameAuto => {
                 self.auto_rename(&mut file);
@@ -2373,6 +2418,8 @@ impl Shell {
                 }
                 self.cancels.remove(&job.id);
                 self.active_jobs = self.active_jobs.saturating_sub(1);
+                let completed_ok =
+                    error.is_none() && !cancelled && !self.cancel_all && !job.edit_after;
                 if error.as_deref().is_some_and(is_source_retained) {
                     job.source_retained = true;
                     job.last_error = Some(COPIED_SOURCE_RETAINED.to_string());
@@ -2433,6 +2480,9 @@ impl Shell {
                 }
                 self.resume_edit_recheck();
                 self.pump_workers();
+                if completed_ok {
+                    self.restore_batch_report();
+                }
             }
             XferEvent::Listed {
                 generation,
@@ -2448,16 +2498,22 @@ impl Shell {
                     let walking = self.walk_list;
                     self.walk_list = false;
                     if walking {
+                        let path = self
+                            .walk_queue
+                            .front()
+                            .map(|root| root.remote_path.clone())
+                            .unwrap_or_default();
+                        self.record_failed(&path, &err);
                         self.walk_queue.pop_front();
                     } else {
                         self.pending_scan.pop_front();
+                        let message = session::redact(
+                            &format!("Remote list failed: {err}"),
+                            self.password_secret(),
+                        );
+                        self.status = message.clone();
+                        self.push_toast(message);
                     }
-                    let message = session::redact(
-                        &format!("Remote list failed: {err}"),
-                        self.password_secret(),
-                    );
-                    self.status = message.clone();
-                    self.push_toast(message);
                     if walking
                         && self.walk_queue.front().is_some()
                         && let Some(info) = self.active_connection.clone()
@@ -2501,13 +2557,19 @@ impl Shell {
             if is_dot_or_dotdot(&entry.name) {
                 continue;
             }
-            let Ok(remote_path) = session::join_remote(&remote_root, &entry.name) else {
-                self.status = "path escapes directory".to_string();
-                continue;
+            let remote_path = match session::join_remote(&remote_root, &entry.name) {
+                Ok(path) => path,
+                Err(err) => {
+                    self.record_failed(&entry.name, &err.to_string());
+                    continue;
+                }
             };
-            let Ok(local_path) = xfer::safe_local_child(&local_root, &entry.name) else {
-                self.status = "path escapes directory".to_string();
-                continue;
+            let local_path = match xfer::safe_local_child(&local_root, &entry.name) {
+                Ok(path) => path,
+                Err(err) => {
+                    self.record_failed(&remote_path, &err.to_string());
+                    continue;
+                }
             };
             if entry.is_dir() {
                 self.walk_queue.push_back(WalkRoot {
@@ -2720,6 +2782,7 @@ impl Shell {
         self.cancel_transfers();
         self.pending_scan.clear();
         self.walk_queue.clear();
+        self.clear_batch_report();
         self.walk_list = false;
         self.queue.clear_pending();
         for job in std::mem::take(&mut self.queue.active) {
